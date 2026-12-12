@@ -166,7 +166,7 @@ struct PricePanel: View {
                         }
                     }
                 }.textSelection(.enabled)
-            }.frame(height:198)
+            }.frame(minHeight:150,idealHeight:150,maxHeight:.infinity)
         }.font(.caption)
     }
 }

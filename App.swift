@@ -31,35 +31,23 @@ final class Store: ObservableObject {
     }
 }
 struct Receipt: View {
-    let title: String, current: Usage, cumulative: Usage
+    let current: Usage, cumulative: Usage
     let plan: Bool
     init(s: Summary, turn: Turn, plan:Bool) {
         self.plan = plan
-        title = s.titles[turn.session] ?? "Codex"
         current = s.turns[turn] ?? Usage()
         cumulative = s.sessions[turn.session] ?? Usage()
     }
-    var floating = false
     var body: some View {
-        if floating {
-            VStack(spacing:7) {
-                tableRow("",nil).font(.system(size:11)).foregroundStyle(.secondary)
-                Divider()
-                tableRow("本轮",current)
-                tableRow("会话累计",cumulative)
-            }
-            .font(.system(size:12)).monospacedDigit()
-            .padding(.horizontal,14).padding(.vertical,11)
-            .background(.regularMaterial,in:RoundedRectangle(cornerRadius:15))
-        } else {
-            VStack(alignment:.leading,spacing:9) {
-                Label(title,systemImage:"checkmark.circle.fill")
-                    .font(.headline).foregroundStyle(.teal).lineLimit(1)
-                row("本轮",current)
-                row("会话累计",cumulative)
-                Text(current.detail).font(.caption).foregroundStyle(.secondary)
-            }.padding(14).background(.regularMaterial,in:RoundedRectangle(cornerRadius:15))
+        VStack(spacing:7) {
+            tableRow("",nil).font(.system(size:11)).foregroundStyle(.secondary)
+            Divider()
+            tableRow("本轮",current)
+            tableRow("会话累计",cumulative)
         }
+        .font(.system(size:12)).monospacedDigit()
+        .padding(.horizontal,14).padding(.vertical,11)
+        .background(.regularMaterial,in:RoundedRectangle(cornerRadius:15))
     }
     private func tableRow(_ label:String, _ usage:Usage?) -> some View {
         HStack(spacing:8) {
@@ -76,110 +64,6 @@ struct Receipt: View {
             Text(usage?.money(plan:plan) ?? (plan ? "套餐≈" : "API"))
                 .fontWeight(.medium).frame(maxWidth:.infinity,alignment:.trailing)
         }.lineLimit(1).minimumScaleFactor(0.72)
-    }
-    func row(_ name:String,_ u:Usage) -> some View {
-        HStack {
-            Text(name).frame(width:60,alignment:.leading)
-            Spacer()
-            Text(u.count+" tokens")
-            Spacer()
-            Text(u.money(plan:plan)).bold()
-        }.font(.system(size:12)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-    }
-}
-struct Dashboard: View {
-    @ObservedObject var store: Store
-    @ObservedObject var monitor: PriceMonitor
-    var tab: Int { store.tab }
-    var query: String { store.query }
-    var s: Summary { store.data }
-    var rows:[String:Usage] { tab == 0 ? s.sessions : (tab == 1 ? s.projects : s.models) }
-    func name(_ key:String) -> String {
-        if tab == 0 { return (s.titles[key] ?? "会话")+" · "+key.suffix(6) }
-        return key
-    }
-    var body: some View {
-        VStack(alignment:.leading,spacing:12) {
-            HStack {
-                Label("Codex 用量",systemImage:"chart.bar.fill").font(.title2.bold())
-                Spacer()
-                Toggle("结束提示",isOn:$store.notices).toggleStyle(.switch).controlSize(.small)
-            }
-            Picker("统计账号",selection:Binding(get:{ s.scope },set:{ store.selectAccount?($0) })) {
-                Text("当前 · "+s.accountLabel(s.signedIn)).tag(Account.current)
-                Divider()
-                ForEach(s.accounts,id:\.self) { account in
-                    Text(s.accountLabel(account)).tag(account)
-                }
-                Divider()
-                Text("全部账号").tag(Account.all)
-            }.pickerStyle(.menu).disabled(!store.ready)
-            if s.archiveErrors > 0 {
-                Text("用量存档异常，部分历史可能缺失或尚未保存").foregroundStyle(.orange)
-            }
-            Picker("费用口径",selection:$store.plan) {
-                Text("API 原价").tag(false)
-                Text("套餐等价 ≈").tag(true)
-            }.labelsHidden().pickerStyle(.segmented)
-            if store.plan {
-                Text("仅符合条件的 6.3 Astra 标准用量按约 ⅓ 折算，其余保留原价。")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("当前会话折算 \(s.latest.flatMap { s.sessions[$0.session]?.eligibleTokens }.map { $0.formatted() } ?? "0") tokens · 非实际扣费")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if !store.ready { ProgressView("正在读取本机会话…") }
-            if s.errors > 0 { Text("有 \(s.errors) 处日志读取异常，统计可能不完整").foregroundStyle(.orange) }
-            if let t = s.latest { Receipt(s:s,turn:t,plan:store.plan) }
-            HStack(spacing:8) {
-                card("今日",s.today)
-                card("本月",s.month)
-                card("全部",s.all)
-            }
-            Picker("",selection:$store.tab) {
-                Text("会话").tag(0)
-                Text("项目").tag(1)
-                Text("模型").tag(2)
-                Text(monitor.book.unread ? "价格 •" : "价格").tag(3)
-            }.pickerStyle(.segmented).labelsHidden()
-            if tab == 3 {
-                PricePanel(monitor:monitor)
-            } else {
-                TextField("搜索全部记录",text:$store.query).textFieldStyle(.roundedBorder)
-                ScrollView {
-                    LazyVStack(spacing:0) {
-                        ForEach(rows.keys.filter { query.isEmpty || name($0).localizedCaseInsensitiveContains(query) }
-                            .sorted { rows[$0]!.total > rows[$1]!.total },id:\.self) { key in
-                            if let u = rows[key] {
-                                VStack(alignment:.leading,spacing:5) {
-                                    HStack {
-                                        Text(name(key)).lineLimit(1).truncationMode(.middle).help(key)
-                                        Spacer()
-                                        Text(u.money(plan:store.plan)).bold().fixedSize()
-                                    }
-                                    Text(u.count+" tokens · "+u.detail).font(.caption).foregroundStyle(.secondary)
-                                }.padding(.vertical,8)
-                                Divider()
-                            }
-                        }
-                    }
-                }.frame(height:205)
-            }
-            Text("含子代理 · 速度未知按 Standard 估算 "+s.all.assumed.formatted()+" tokens")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                if s.all.unknown > 0 { Text("* 未计价 \(s.all.unknown.formatted()) tokens").font(.caption).foregroundStyle(.orange) }
-                Spacer()
-                Button("退出") { NSApp.terminate(nil) }
-            }
-        }.padding(16).frame(width:465)
-    }
-    func card(_ label:String,_ u:Usage) -> some View {
-        VStack(alignment:.leading,spacing:4) {
-            Text(label).foregroundStyle(.secondary)
-            Text(u.money(plan:store.plan)).font(.title3.bold()).monospacedDigit()
-            Text(u.count+" tokens").font(.caption).foregroundStyle(.secondary)
-        }.lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth:.infinity,alignment:.leading)
-            .padding(9).background(.teal.opacity(0.09),in:RoundedRectangle(cornerRadius:10))
     }
 }
 
@@ -222,10 +106,8 @@ struct DismissButton: NSViewRepresentable {
 struct FloatingReceipt: View {
     let receipt: Receipt
     init(receipt: Receipt, button: NotificationCloseButton) {
-        var content = receipt
-        content.floating = true
         self.button = button
-        self.receipt = content
+        self.receipt = receipt
     }
     let button: NotificationCloseButton
     var body: some View {
@@ -265,6 +147,54 @@ final class FloatingPanel: NSPanel {
     }
 }
 
+// Keep the native title bar outside the scrollable content, even on short displays.
+final class DashboardPanel: NSWindow {
+    init(store:Store, monitor:PriceMonitor) {
+        super.init(contentRect:NSRect(x:0,y:0,width:532,height:640),
+                   styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        title = "Codex 用量"
+        isReleasedWhenClosed = false
+        isMovable = true
+        hidesOnDeactivate = false
+        level = .statusBar
+        collectionBehavior = [.moveToActiveSpace,.fullScreenAuxiliary]
+        let host = NSHostingView(rootView:ViewThatFits(in:.vertical) {
+            Dashboard(store:store,monitor:monitor)
+            ScrollView {
+                Dashboard(store:store,monitor:monitor).fixedSize(horizontal:false,vertical:true)
+            }
+        })
+        host.sizingOptions = []
+        contentView = host
+        contentMinSize = NSSize(width:490,height:300)
+    }
+
+    static func placement(area:NSRect, anchor:CGFloat, size:NSSize) -> NSRect {
+        let safe = area.insetBy(dx:8,dy:8)
+        let width = min(safe.width,size.width)
+        let height = min(safe.height,size.height)
+        let x = min(max(anchor-width/2,safe.minX),safe.maxX-width)
+        return NSRect(x:x,y:safe.maxY-height,width:width,height:height)
+    }
+
+    func present(from button:NSStatusBarButton) {
+        if isMiniaturized {
+            NSApp.activate(ignoringOtherApps:true)
+            deminiaturize(nil)
+            makeKeyAndOrderFront(nil)
+            return
+        }
+        guard let origin = button.window, let screen = origin.screen ?? NSScreen.main else { return }
+        let anchor = origin.convertToScreen(button.convert(button.bounds,to:nil)).midX
+        let rect = Self.placement(area:screen.visibleFrame,anchor:anchor,size:frame.size)
+        setFrame(rect,display:true)
+        NSApp.activate(ignoringOtherApps:true)
+        makeKeyAndOrderFront(nil)
+    }
+
+    override func cancelOperation(_ sender:Any?) { orderOut(nil) }
+}
+
 @main
 final class App: NSObject, NSApplicationDelegate {
     static let delegate = App()
@@ -275,7 +205,7 @@ final class App: NSObject, NSApplicationDelegate {
         app.run()
     }
     let store = Store()
-    let pop = NSPopover()
+    var dashboard: DashboardPanel!
     let queue = DispatchQueue(label:"local.codex.meter",qos:.utility)
     var item: NSStatusItem!
     var panel: NSPanel?
@@ -288,7 +218,7 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func openPrices() {
         closeNotice()
         store.tab = 3
-        if !pop.isShown { toggle() }
+        if dashboard.isVisible && !dashboard.isMiniaturized { dashboard.makeKeyAndOrderFront(nil) } else { toggle() }
     }
     func showNotice(_ changes:[String]) {
         guard let screen = panel?.screen ?? NSScreen.main else { return }
@@ -352,8 +282,7 @@ final class App: NSObject, NSApplicationDelegate {
             self.refreshTitle()
             self.renderReceipt(self.store.data,allowOpen:false)
         }
-        pop.behavior = .transient
-        pop.contentViewController = NSHostingController(rootView:Dashboard(store:store,monitor:monitor))
+        dashboard = DashboardPanel(store:store,monitor:monitor)
         timer = DispatchSource.makeTimerSource(queue:queue)
         timer.schedule(deadline:.now(),repeating:.milliseconds(500),leeway:.milliseconds(70))
         timer.setEventHandler { [self] in
@@ -397,8 +326,40 @@ final class App: NSObject, NSApplicationDelegate {
                 priceDetails?.performClick(nil)
                 precondition(!notice.isVisible && store.tab == 3)
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.6) { [self] in
-                    print("prices",pop.isShown,"rates",monitor.book.versions.last?.rates.count ?? 0)
-                    pop.performClose(nil)
+                    let window = dashboard!
+                    let area = window.screen!.visibleFrame
+                    print("prices",window.isVisible,"rates",monitor.book.versions.last?.rates.count ?? 0)
+                    print("dashboard",window.frame,"visible area",area)
+                    precondition(window.isVisible && window.isMovable && window.styleMask.contains(.titled))
+                    precondition(area.contains(window.frame))
+                    let small = NSRect(x:-1440,y:100,width:1440,height:590)
+                    for edge in [small.minX,small.maxX] {
+                        let rect = DashboardPanel.placement(area:small,anchor:edge,size:window.frame.size)
+                        precondition(small.contains(rect) && rect.maxY == small.maxY-8)
+                    }
+                    let before = window.frame
+                    window.setFrameOrigin(NSPoint(x:before.minX,y:before.minY-5))
+                    store.tab = 0
+                    store.query = "显示测试"
+                    precondition(window.frame.origin.y == before.minY-5)
+                    toggle()
+                    precondition(!window.isVisible)
+                    toggle()
+                    precondition(window.isVisible && area.contains(window.frame))
+                    let yellow = window.standardWindowButton(.miniaturizeButton)!
+                    print("minimize enabled",yellow.isEnabled)
+                    precondition(yellow.isEnabled)
+                    yellow.performClick(nil)
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.8) { [self] in
+                        print("miniaturized",window.isMiniaturized)
+                        precondition(window.isMiniaturized)
+                        toggle()
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.8) {
+                            precondition(!window.isMiniaturized && window.isVisible)
+                            print("restored",window.isVisible)
+                            window.performClose(nil)
+                        }
+                    }
                 }
             }
             let next = Turn(session:t.session,id:"2")
@@ -442,11 +403,8 @@ final class App: NSObject, NSApplicationDelegate {
         monitor.start()
     }
     @objc func toggle() {
-        if pop.isShown { pop.performClose(nil) }
-        else if let b = item.button {
-            NSApp.activate(ignoringOtherApps:true)
-            pop.show(relativeTo:b.bounds,of:b,preferredEdge:.minY)
-        }
+        if dashboard.isVisible && !dashboard.isMiniaturized { dashboard.orderOut(nil) }
+        else if let button = item.button { dashboard.present(from:button) }
     }
     func update(_ s: Summary, testing: Bool = false) {
         if s.signedIn != store.data.signedIn || s.scope != store.data.scope {
