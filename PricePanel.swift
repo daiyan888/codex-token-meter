@@ -190,7 +190,7 @@ struct PriceNotice: View {
                 NoticeAction(button:close).fixedSize()
                 NoticeAction(button:details).fixedSize()
             }
-        }.padding(14).frame(width:373).background(.regularMaterial,in:RoundedRectangle(cornerRadius:15))
+        }.padding(14).frame(width:373).notificationSurface()
     }
 }
 private struct NoticeAction: NSViewRepresentable {

@@ -30,6 +30,39 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(notices,forKey:"alerts") }
     }
 }
+private let notificationShape = RoundedRectangle(cornerRadius:20,style:.continuous)
+
+extension View {
+    func notificationSurface() -> some View { modifier(NotificationSurface()) }
+}
+
+private struct NotificationSurface: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    func body(content:Content) -> some View {
+        let fill = scheme == .dark ? Color.black.opacity(0.58) : Color.white.opacity(0.84)
+        if #available(macOS 26.0, *) {
+            content.background(fill,in:notificationShape)
+                .glassEffect(.regular,in:notificationShape)
+                .overlay(notificationShape.strokeBorder(.primary.opacity(0.10),lineWidth:0.5).allowsHitTesting(false))
+        } else {
+            content.background(fill,in:notificationShape)
+                .background(.ultraThinMaterial,in:notificationShape)
+                .overlay(notificationShape.strokeBorder(.primary.opacity(0.16),lineWidth:0.5).allowsHitTesting(false))
+        }
+    }
+}
+
+// Keep the soft shadow outside the interactive window so it never blocks clicks.
+private struct BannerShadow: View {
+    var body: some View {
+        notificationShape.fill(.black)
+            .shadow(color:.black.opacity(0.09),radius:15,y:5)
+            .overlay(notificationShape.fill(.black).blendMode(.destinationOut))
+            .compositingGroup()
+            .padding(40)
+    }
+}
+
 struct Receipt: View {
     let current: Usage, cumulative: Usage
     let plan: Bool
@@ -47,7 +80,7 @@ struct Receipt: View {
         }
         .font(.system(size:12)).monospacedDigit()
         .padding(.horizontal,14).padding(.vertical,11)
-        .background(.regularMaterial,in:RoundedRectangle(cornerRadius:15))
+        .notificationSurface()
     }
     private func tableRow(_ label:String, _ usage:Usage?) -> some View {
         HStack(spacing:8) {
@@ -121,6 +154,27 @@ struct FloatingReceipt: View {
 
 // SwiftUI text and tooltip views can intercept background window dragging.
 final class FloatingPanel: NSPanel {
+    func showBanner(top:CGFloat = 0, left:CGFloat = 0) {
+        hasShadow = false
+        let bounds = NSRect(x:frame.minX+left,y:frame.minY,
+                            width:frame.width-left,height:frame.height-top)
+        let shadow = NSPanel(contentRect:bounds.insetBy(dx:-40,dy:-40),
+                             styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        shadow.isOpaque = false
+        shadow.backgroundColor = .clear
+        shadow.hasShadow = false
+        shadow.ignoresMouseEvents = true
+        shadow.hidesOnDeactivate = false
+        shadow.level = level
+        shadow.collectionBehavior = collectionBehavior
+        shadow.setAccessibilityElement(false)
+        let host = NSHostingView(rootView:BannerShadow().accessibilityHidden(true))
+        host.sizingOptions = []
+        shadow.contentView = host
+        addChildWindow(shadow,ordered:.below)
+        orderFrontRegardless()
+    }
+
     private var anchor: NSPoint?
     override func sendEvent(_ event:NSEvent) {
         switch event.type {
@@ -241,7 +295,7 @@ final class App: NSObject, NSApplicationDelegate {
         window.hidesOnDeactivate = false
         window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
         window.contentView = view
-        window.orderFrontRegardless()
+        window.showBanner()
         notice = window
     }
     weak var dismissButton: NotificationCloseButton?
@@ -314,6 +368,9 @@ final class App: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [self] in
                 guard let notice, let panel else { preconditionFailure() }
                 for window in [panel,notice] {
+                    guard let shadow = window.childWindows?.first else { preconditionFailure() }
+                    precondition(!window.hasShadow && shadow.isVisible && shadow.ignoresMouseEvents)
+                    let offset = shadow.frame.minX-window.frame.minX
                     let start = window.frame.origin
                     for type:NSEvent.EventType in [.leftMouseDown,.leftMouseDragged,.leftMouseUp] {
                         let point = NSPoint(x:type == .leftMouseDragged ? 115 : 140,y:window.frame.height/2)
@@ -321,9 +378,12 @@ final class App: NSObject, NSApplicationDelegate {
                             windowNumber:window.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!)
                     }
                     precondition(abs(window.frame.minX-start.x+25) < 1)
+                    precondition(abs(shadow.frame.minX-window.frame.minX-offset) < 1)
                 }
                 print("dragged both panels",notice.isVisible)
+                let priceShadow = notice.childWindows?.first
                 priceDetails?.performClick(nil)
+                precondition(priceShadow?.isVisible == false)
                 precondition(!notice.isVisible && store.tab == 3)
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.6) { [self] in
                     let window = dashboard!
@@ -445,13 +505,12 @@ final class App: NSObject, NSApplicationDelegate {
         window.level = .statusBar
         window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
         window.hidesOnDeactivate = false
-        window.hasShadow = true
         window.contentView = view
         // Track the entire panel so the pointer can reach the overlapping corner.
         view.addTrackingArea(NSTrackingArea(rect:.zero,options:[.mouseEnteredAndExited,.activeAlways,.inVisibleRect],
                                             owner:button,userInfo:nil))
         window.acceptsMouseMovedEvents = true
-        window.orderFrontRegardless()
+        window.showBanner(top:6,left:7)
         button.isHidden = !view.bounds.contains(view.convert(window.mouseLocationOutsideOfEventStream,from:nil))
         panel = window
     }
