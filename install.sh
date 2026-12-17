@@ -9,9 +9,9 @@ temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 bundle="$temp/Codex Token Meter.app"
 mkdir -p "$bundle/Contents/"{MacOS,Resources} "$HOME/Applications" "$HOME/Library/LaunchAgents"
-swiftc -O Meter.swift Accounts.swift Pricing.swift Allowance.swift Tiers.swift PricingTests.swift Tests.swift -o "$temp/tests"
+swiftc -O Meter.swift Calibration.swift Accounts.swift Quota.swift Tibo.swift Pricing.swift Allowance.swift Tiers.swift PricingTests.swift Tests.swift -o "$temp/tests"
 "$temp/tests"
-swiftc -O Meter.swift Accounts.swift Pricing.swift Allowance.swift Tiers.swift PricePanel.swift Dashboard.swift App.swift -o "$bundle/Contents/MacOS/TokenMeter"
+swiftc -O Meter.swift Calibration.swift Accounts.swift Quota.swift Tibo.swift Pricing.swift Allowance.swift Tiers.swift PricePanel.swift Dashboard.swift App.swift -o "$bundle/Contents/MacOS/TokenMeter"
 cp prices.json "$bundle/Contents/Resources/"
 icons="$temp/AppIcon.iconset"
 mkdir "$icons"

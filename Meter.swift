@@ -19,7 +19,29 @@ struct Usage: Codable, Equatable {
     var assumed = 0
     var eligibleTokens = 0
     var eligibleUSD = 0.0
-    var equivalentUSD: Double { (usd - eligibleUSD) + eligibleUSD / 3 }
+    var weeklyEstimate: Double?
+    var coveredTokens: Int?
+    var weeklyLabel: String {
+        guard let weeklyEstimate else { return total > 0 ? "校准中" : "—" }
+        let value = weeklyEstimate < 0.01 ? "<0.01%" : String(format:"≈%.2f%%",weeklyEstimate)
+        return value + ((coveredTokens ?? 0) < total ? "*" : "")
+    }
+    var weeklyHelp: String {
+        "按账号、套餐、模型和速度估算，合计可跨周。并发或其他设备会影响精度。\n覆盖 " +
+        (coveredTokens ?? 0).formatted() + " / " + total.formatted() + " tokens。* 仅含已校准部分。"
+    }
+    // Only derived summaries carry subscription costs. Never add tariff equivalents to them.
+    var subscriptionUSD: Double?
+    var subscriptionTokens: Int?
+    var originalUSD: Double { (usd - eligibleUSD) + eligibleUSD / 3 }
+    var equivalentUSD: Double { subscriptionUSD ?? originalUSD }
+    var partialCost: Bool { subscriptionUSD != nil && (subscriptionTokens ?? 0) < total }
+    var costHelp: String {
+        let base = String(format:"原套餐等价 $%.3f",originalUSD)
+        guard subscriptionUSD != nil else { return "未分摊，沿用" + base }
+        return "订阅成本估算 · 已覆盖 " + (subscriptionTokens ?? 0).formatted() + " / " +
+            total.formatted() + " tokens\n" + base + " · 不代表实际扣款"
+    }
     var cacheTokens: Int { cached + write }
     var uncachedInput: Int { max(0,input - cacheTokens) }
     var compactInput: String { Self.compact(uncachedInput) + "+" + Self.compact(cacheTokens) }
@@ -39,7 +61,11 @@ struct Usage: Codable, Equatable {
     static func + (a: Self, b: Self) -> Self {
         Self(input:a.input+b.input, cached:a.cached+b.cached, output:a.output+b.output,
              write:a.write+b.write, unknown:a.unknown+b.unknown, usd:a.usd+b.usd, assumed:a.assumed+b.assumed,
-             eligibleTokens:a.eligibleTokens+b.eligibleTokens,eligibleUSD:a.eligibleUSD+b.eligibleUSD)
+             eligibleTokens:a.eligibleTokens+b.eligibleTokens,eligibleUSD:a.eligibleUSD+b.eligibleUSD,
+             weeklyEstimate:a.weeklyEstimate == nil && b.weeklyEstimate == nil ? nil : (a.weeklyEstimate ?? 0)+(b.weeklyEstimate ?? 0),
+             coveredTokens:a.coveredTokens == nil && b.coveredTokens == nil ? nil : (a.coveredTokens ?? 0)+(b.coveredTokens ?? 0),
+             subscriptionUSD:a.subscriptionUSD == nil && b.subscriptionUSD == nil ? nil : (a.subscriptionUSD ?? 0)+(b.subscriptionUSD ?? 0),
+             subscriptionTokens:a.subscriptionTokens == nil && b.subscriptionTokens == nil ? nil : (a.subscriptionTokens ?? 0)+(b.subscriptionTokens ?? 0))
     }
     func delta(from old: Self, price: [Double]?) -> Self {
         let base = total < old.total ? Self() : old
@@ -59,15 +85,16 @@ struct Turn: Hashable {
     let session, id: String
 }
 struct Summary {
+    var analysis = QuotaAnalysis()
+    var monthlyFees = [String:Double]()
     var signedIn = Account.unknown
+    var displayName:String?
     var scope = Account.current
     var accounts = [String]()
     var plans = [String:String]()
+    var quotas = [String:QuotaSnapshot]()
+    var quotaKey:String { scope == Account.current ? signedIn : scope }
     var archiveErrors = 0
-    func accountLabel(_ key:String) -> String {
-        let label = Account.label(key)
-        return plans[key].map { label+" · "+$0 } ?? label
-    }
     var today = Usage(), month = Usage(), all = Usage()
     var sessions = [String:Usage](), projects = [String:Usage](), models = [String:Usage]()
     var turns = [Turn:Usage](), titles = [String:String]()
@@ -93,6 +120,11 @@ final class Log {
     var latestUsage: (turn: String, date: Date)?
     var completed = [String:String]()
     var composerStart: Date?
+    var starts = [String:Date]()
+    var dates = [String:Date]()
+    var turnPlans = [String:String]()
+    var observations = [QuotaObservation]()
+    var quotas = [String:QuotaSnapshot]()
     var errors = 0
     static let parser: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -137,6 +169,7 @@ final class Log {
                    attribution["turn_trigger"] as? String == "composer",
                    let date = Self.parser.date(from:stamp) ?? ISO8601DateFormatter().date(from:stamp) {
                     composerStart = date
+                    if !turn.isEmpty { starts[turn] = date }
                 }
             case "task_complete":
                 if primary { completed[root ?? turn] = stamp }
@@ -146,26 +179,39 @@ final class Log {
                 guard let input = t["input_tokens"] as? Int, let output = t["output_tokens"] as? Int,
                       let date = Self.parser.date(from:stamp) ?? ISO8601DateFormatter().date(from:stamp)
                 else { errors += 1; return }
+                if primary, let limits = p["rate_limits"] as? Object,
+                   let snapshot = QuotaSnapshot.fromLog(limits,at:date) {
+                    quotas[turn] = snapshot
+                }
                 if let raw = (p["rate_limits"] as? Object)?["plan_type"] as? String {
                     plan = ["pro":"Pro","promax":"Pro Max","plus":"Plus","business":"Business",
                             "team":"Team","enterprise":"Enterprise","free":"Free"][raw] ?? raw
                     planDate = date
+                    turnPlans[turn] = plan
                 }
                 let now = Usage(input:input, cached:t["cached_input_tokens"] as? Int ?? 0,
                                 output:output, write:t["cache_write_input_tokens"] as? Int ?? 0)
                 let name = info["model"] as? String ?? model
                 let tier = speed(info["service_tier"] as? String) ?? speed(p["service_tier"] as? String)
                     ?? contextSpeed ?? prices.modes[id+"/"+localTurn]
-                let mode = tier ?? "standard"
+                let inherited = !primary && !turn.isEmpty && !session.isEmpty ? prices.modes[session+"/"+turn] : nil
+                let resolved = tier ?? inherited
+                let mode = resolved ?? "standard"
                 let keyName = mode == "standard" ? name : name+" · "+mode
-                var change = now.delta(from:last,price:prices.rate(keyName,at:date))
-                if tier == nil { change.assumed = change.total }
-                if change.unknown == 0, Allowance.eligible(model:name,tier:tier,date:date,limits:p["rate_limits"] as? Object) {
+                let rate = prices.rate(keyName,at:date)
+                var change = now.delta(from:last,price:rate)
+                if resolved == nil { change.assumed = change.total }
+                if change.unknown == 0, Allowance.eligible(model:name,tier:resolved,date:date,limits:p["rate_limits"] as? Object) {
                     change.eligibleTokens = change.total
                     change.eligibleUSD = change.usd
                 }
                 last = now
                 if change.total > 0 {
+                    if date >= Date().addingTimeInterval(-28*86400) {
+                        observations.append(QuotaObservation(date:date,turn:turn,model:keyName,
+                            usage:change,limits:p["rate_limits"] as? Object,rate:rate))
+                    }
+                    dates[turn] = date
                     latestUsage = (turn, date)
                     let key = Key(day:Self.day(date), model:keyName, turn:turn)
                     buckets[key] = buckets[key,default:Usage()] + change
@@ -195,6 +241,7 @@ final class Log {
 struct DesktopRoute {
     private var previous = [String:String]()
     private var owner: String?
+    private var lastActivity:Int64 = 0
     private(set) var session: String?
 
     mutating func refresh(home: URL, account:String = Account.unknown) -> Bool {
@@ -213,6 +260,8 @@ struct DesktopRoute {
         defer { sqlite3_finalize(statement) }
         var routes = [String:String]()
         var activity = [String:Int64]()
+        var recent = [String:String]()
+        var mapped = Set<String>()
         while true {
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { break }
@@ -221,7 +270,10 @@ struct DesktopRoute {
             if account != Account.unknown, let bytes = sqlite3_column_text(statement,3),
                let mapping = try? JSONSerialization.jsonObject(with:Data(String(cString:bytes).utf8)) as? Object {
                 let owners = mapping.keys.compactMap { (try? JSONDecoder().decode([String].self,from:Data($0.utf8)))?.first }
-                if !owners.isEmpty && !owners.contains(where:{ Account.key($0) == account }) { continue }
+                if !owners.isEmpty {
+                    guard owners.contains(where:{ Account.key($0) == account }) else { continue }
+                    mapped.insert(scope)
+                }
             }
             let raw = String(cString:sqlite3_column_text(statement,1))
             // Sidebar navigation wraps the same route in an object with row metadata.
@@ -231,6 +283,11 @@ struct DesktopRoute {
             if let bytes = sqlite3_column_text(statement,2),
                let times = try? JSONDecoder().decode([String:Int64].self,from:Data(String(cString:bytes).utf8)) {
                 activity[scope] = times.values.max()
+                if let key = times.max(by:{ $0.value < $1.value })?.key,
+                   let parts = try? JSONDecoder().decode([String].self,from:Data(key.utf8)),
+                   parts.count == 2, parts[0] == "local", let id = UUID(uuidString:parts[1]) {
+                    recent[scope] = id.uuidString.lowercased()
+                }
             }
         }
         guard !routes.isEmpty else { return false }
@@ -239,8 +296,18 @@ struct DesktopRoute {
             let candidates = changed.isEmpty ? Array(routes.keys) : changed
             owner = candidates.max { activity[$0,default:0] < activity[$1,default:0] }
         }
+        let cold = previous.isEmpty
         previous = routes
         guard let owner, let route = routes[owner] else { return false }
+        // A restored desktop can keep the former route while the composer is already active elsewhere.
+        let activityTime = activity[owner,default:0]
+        defer { lastActivity = activityTime }
+        if ((cold && !mapped.contains(owner)) || changed.isEmpty), activityTime > lastActivity, let id = recent[owner] {
+            guard id != session else { return false }
+            session = id
+            return true
+        }
+        guard cold || !changed.isEmpty else { return false }
         let parts = route.split(whereSeparator:{ "/?#".contains($0) })
         guard parts.count >= 2, parts[0] == "local",
               let id = UUID(uuidString:String(parts[1]))?.uuidString.lowercased(),
@@ -266,17 +333,32 @@ final class Meter {
     private var lastConversation: Date
     private var route = DesktopRoute()
     private var signedIn: String?
+    private var displayName:String?
+    private var loginSince = Date.distantFuture
     private var scope = Account.current
     let archive: UsageArchive
+    func desktopRestarted() {
+        route = DesktopRoute()
+        needsScan = true
+    }
+    var monthlyFees = [String:Double]() { didSet { needsScan = true } }
     func selectAccount(_ value:String) {
         scope = value
         needsScan = true
     }
     private var nextScan = 0.0
     func poll() -> Summary? {
-        let account = Account.signedIn(home:home)
+        let profile = Account.profile(home:home)
+        let account = profile.key
+        if displayName != profile.name {
+            displayName = profile.name
+            needsScan = true
+        }
         if signedIn != account {
             if signedIn != nil { scope = Account.current }
+            // Never transfer the entire session when a different account resumes it.
+            let login = home.appendingPathComponent("auth.json")
+            loginSince = (try? login.resourceValues(forKeys:[.contentModificationDateKey]))?.contentModificationDate ?? Date()
             signedIn = account
             route = DesktopRoute()
             needsScan = true
@@ -287,7 +369,7 @@ final class Meter {
         let changed = tierIndex.refresh(home:home)
         if !changed.isEmpty {
             prices.modes = tierIndex.values
-            logs = logs.filter { !changed.contains($0.value.id) }
+            logs = logs.filter { !changed.contains($0.value.id) && !changed.contains($0.value.session) }
         }
         nextScan = now + 2.8
         defer { needsScan = false }
@@ -323,7 +405,7 @@ final class Meter {
                     changed = true
                     try autoreleasepool { try log.read(url,prices:prices) }
                     logs[path] = log
-                    archive.capture(log)
+                    archive.capture(log,login:signedIn ?? Account.unknown,since:loginSince)
                 }
                 errors += log.errors
             } catch { errors += 1 }
@@ -340,10 +422,11 @@ final class Meter {
         var s = Summary()
         s.errors = errors
         s.archiveErrors = archiveErrors
-        s.signedIn = signedIn ?? Account.signedIn(home:home)
+        s.signedIn = signedIn ?? Account.profile(home:home).key
+        s.displayName = displayName
         s.scope = scope
         let owner = scope == Account.current ? s.signedIn : scope
-        let records = archive.records.values
+        let records = archive.records.values.flatMap { $0.parts(root:archive.records[$0.session]) }
         var accounts = Set(records.map(\.account))
         if s.signedIn != Account.unknown { accounts.insert(s.signedIn) }
         s.accounts = accounts.sorted()
@@ -354,11 +437,24 @@ final class Meter {
                 planTimes[entry.account] = time
             }
         }
+        // Background tasks can retain a thread creator from another login.
+        // Keep the selected billing profile stable without repricing mismatched events.
+        for key in s.accounts {
+            let configured = ["Pro","Pro Max","Plus","Business"].filter { monthlyFees[Subscription.key(key,$0)] != nil }
+            if configured.count == 1 && ["Pro","Pro Max"].contains(s.plans[key] ?? "") &&
+                ["Pro","Pro Max"].contains(configured[0]) { s.plans[key] = configured[0] }
+        }
         let visible = records.filter { owner == Account.all || $0.account == owner }
         let visibleRoots = Set(visible.filter(\.primary).map(\.session))
         var selected = owner == s.signedIn || owner == Account.all ? route.session : nil
-        if let id = selected, let root = archive.records[id], root.account != s.signedIn { selected = nil }
+        if let id = selected, let root = archive.records[id], root.account != s.signedIn, root.owners?.values.contains(s.signedIn) != true { selected = nil }
         for log in logs.values {
+            for (turn,snapshot) in log.quotas {
+                let key = archive.records[log.session]?.owners?[turn] ?? log.account
+                if key != Account.unknown && snapshot.date > (s.quotas[key]?.date ?? .distantPast) {
+                    s.quotas[key] = snapshot
+                }
+            }
             if let date = log.composerStart, date > lastConversation {
                 lastConversation = date
                 s.conversationStarted = date
@@ -376,14 +472,18 @@ final class Meter {
         for log in visible where log.primary { projects[log.session] = log.project }
         var latestDate = Date.distantPast
         var done = [(Turn,String)]()
-        for log in records {
+        for log in archive.records.values {
             for (key,time) in log.completed { done.append((Turn(session:log.session,id:key),time)) }
         }
+        s.monthlyFees = monthlyFees
+        let calibration = WeeklyCalibration(records:archive.records,monthlyFees:monthlyFees)
+        s.analysis = calibration.reports[owner] ?? QuotaAnalysis()
         for log in visible {
             let id = log.session
             let project = projects[id] ?? log.project
             if s.titles[id] == nil { s.titles[id] = (project as NSString).lastPathComponent }
-            for (key,u) in log.buckets {
+            for (key,raw) in log.buckets {
+                let u = calibration.estimate(raw,log:log,key:key)
                 let turn = Turn(session:id,id:key.turn)
                 s.all = s.all + u
                 if key.day == day { s.today = s.today + u }
@@ -409,7 +509,8 @@ final class Meter {
                 latestDate = date
                 s.latest = turn
             }
-            if fresh, date >= startup, archive.records[turn.session]?.account == s.signedIn {
+            if fresh, date >= startup, let root = archive.records[turn.session],
+               (root.owners?[turn.id] ?? root.account) == s.signedIn {
                 s.alerts.append(turn)
             }
         }

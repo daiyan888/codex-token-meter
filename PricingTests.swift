@@ -85,6 +85,13 @@ func checkPricing(seed:Prices, directory:URL) throws {
     record(5000000,nil)
     let total = log.buckets.values.reduce(Usage(),+)
     precondition(total.usd == 16+4+4+4 && total.assumed == 1000000 && total.unknown == 1000000)
+    log.session = id
+    log.id = "child"
+    log.turn = turn
+    record(6000000,nil)
+    record(7000000,"standard")
+    let inherited = log.buckets.values.reduce(Usage(),+)
+    precondition(inherited.usd == total.usd+16+4 && inherited.assumed == total.assumed)
 }
 
 func checkAllowance(_ seed: Prices) {
@@ -110,9 +117,21 @@ func checkAllowance(_ seed: Prices) {
     log.model = "gpt-6.2-astra"
     record(9,"standard")
     let result = log.buckets.values.reduce(Usage(),+)
-    precondition(result.eligibleTokens == 3000000 && result.total == 9000000)
-    precondition(result.usd == 80 && result.equivalentUSD == 64)
+    precondition(result.eligibleTokens == 4000000 && result.total == 9000000)
+    precondition(result.usd == 80 && abs(result.equivalentUSD - 176.0/3) < 0.00001)
     precondition(!Allowance.eligible(model:"gpt-6.3-astra",tier:"standard",date:.distantPast,limits:limits))
+
+    var funded = limits
+    funded["credits"] = ["has_credits":true,"unlimited":false]
+    precondition(Allowance.included(funded))
+    funded["secondary"] = ["used_percent":100]
+    precondition(!Allowance.included(funded))
+    funded["secondary"] = nil
+    funded["spend_control_reached"] = true
+    precondition(!Allowance.included(funded))
+    funded["spend_control_reached"] = false
+    funded["plan_type"] = "business"
+    precondition(!Allowance.included(funded))
 
     let page = "<html><p>GPT-6.3 Astra included usage 3×</p></html>"
     let entries = PolicySource.help.extract(page)!

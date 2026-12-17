@@ -5,18 +5,23 @@ enum Allowance {
     static let launch = ISO8601DateFormatter().date(from:"2026-12-11T19:00:00Z")!
 
     static func eligible(model:String, tier:String?, date:Date, limits:Object?) -> Bool {
-        guard model == "gpt-6.3-astra", tier == "standard", date >= launch,
+        model == "gpt-6.3-astra" && tier == "standard" && date >= launch && included(limits)
+    }
+
+    static func included(_ limits:Object?) -> Bool {
+        guard
               let limits, limits["limit_id"] as? String == "codex",
               let plan = limits["plan_type"] as? String,
               ["plus","pro","promax","business","team"].contains(plan.lowercased()),
               let credits = limits["credits"] as? Object,
-              credits["has_credits"] as? Bool == false, credits["unlimited"] as? Bool == false,
+              let hasCredits = credits["has_credits"] as? Bool, credits["unlimited"] as? Bool == false,
+              !hasCredits || ["plus","pro","promax"].contains(plan.lowercased()),
               limits["rate_limit_reached_type"] is NSNull,
               limits["spend_control_reached"] as? Bool != true,
               let primary = limits["primary"] as? Object else { return false }
         let windows = [primary,limits["secondary"] as? Object,limits["individual_limit"] as? Object]
         return windows.compactMap { $0 }.allSatisfy {
-            guard let percent = $0["used_percent"] as? Double else { return false }
+            guard let percent = ($0["used_percent"] as? NSNumber)?.doubleValue else { return false }
             return (0..<100).contains(percent)
         }
     }

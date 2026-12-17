@@ -3,26 +3,88 @@ import SwiftUI
 
 extension Usage {
     var count: String { total.formatted() }
-    func money(plan: Bool) -> String {
+    var money: String {
         if unknown > 0 && unknown == total { return "未计价" }
-        return String(format:"$%.3f",plan ? equivalentUSD : usd) + (unknown > 0 ? "*" : "")
+        let suffix = partialCost || unknown > 0 ? "*" : ""
+        return (subscriptionUSD == nil && total > 0 ? "参考 " : "") + String(format:"$%.3f",equivalentUSD) + suffix
     }
     var detail: String {
         "输入 \(input.formatted())（含缓存命中 \(cached.formatted())） · 输出 \(output.formatted())"
     }
 }
 final class Store: ObservableObject {
+    let quota = QuotaMonitor()
     @Published var data = Summary()
     @Published var ready = false
     var selectAccount: ((String) -> Void)?
-    var onModeChange: (() -> Void)?
-    @Published var plan = UserDefaults.standard.bool(forKey:"planEstimate") {
-        didSet {
-            if !CommandLine.arguments.contains("--smoke-test") {
-                UserDefaults.standard.set(plan,forKey:"planEstimate")
+    var onFees: (([String:Double]) -> Void)?
+    func editMonthlyFee() {
+        let account = data.quotaKey
+        guard let plan = data.plans[account], account != Account.all, account != Account.unknown else { return }
+        let key = Subscription.key(account,plan)
+        let alert = NSAlert()
+        alert.messageText = "订阅月费（美元）"
+        alert.informativeText = accountLabel(account)+"\n按月费 × 12 ÷ 52 分摊每周成本。修改后将重算此账号同套餐的可用记录。留空清除。"
+        let field = NSTextField(frame:NSRect(x:0,y:0,width:260,height:24))
+        field.stringValue = data.monthlyFees[key].map { String(format:"%.2f",$0) } ?? ""
+        field.placeholderString = "例如 200.00"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.window.level = .statusBar
+        alert.addButton(withTitle:"保存")
+        alert.addButton(withTitle:"取消")
+        while alert.runModal() == .alertFirstButtonReturn {
+            let value = field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+            var fees = Subscription.load()
+            if value.isEmpty { fees.removeValue(forKey:key) }
+            else if value.range(of:#"^[0-9]+(\.[0-9]{1,2})?$"#,options:.regularExpression) != nil,
+                    let amount = Double(value), Subscription.valid(amount) {
+                fees[key] = amount
+            } else {
+                alert.informativeText = "请输入 0.01 至 100000 美元，最多两位小数。"
+                continue
             }
-            onModeChange?()
+            UserDefaults.standard.set(fees,forKey:Subscription.storage)
+            onFees?(fees)
+            break
         }
+    }
+    var showReceipt: (() -> Void)?
+    var onNicknameChange: (() -> Void)?
+    @Published private var names = UserDefaults.standard.dictionary(forKey:"accountNicknames") as? [String:String] ?? [:]
+    private var displayNames = UserDefaults.standard.dictionary(forKey:"displayNames") as? [String:String] ?? [:]
+    func rememberName(_ summary:Summary) {
+        guard summary.signedIn != Account.unknown, let name = summary.displayName,
+              displayNames[summary.signedIn] != name else { return }
+        displayNames[summary.signedIn] = name
+        UserDefaults.standard.set(displayNames,forKey:"displayNames")
+    }
+    func accountLabel(_ key:String) -> String {
+        let label = names[key] ?? (key == data.signedIn ? data.displayName : nil) ?? displayNames[key] ?? Account.label(key)
+        guard let plan = data.plans[key] else { return label }
+        if let fee = data.monthlyFees[Subscription.key(key,plan)], ["Pro","Pro Max"].contains(plan),
+           [100.0,200.0,500.0].contains(fee) { return label+" · Pro "+String(Int(fee)) }
+        return label+" · "+plan
+    }
+    func renameAccount() {
+        let key = data.scope == Account.current ? data.signedIn : data.scope
+        guard key != Account.all, key != Account.unknown else { return }
+        let alert = NSAlert()
+        alert.messageText = "设置账号昵称"
+        alert.informativeText = accountLabel(key)+" · 仅保存在本机，留空恢复默认名称"
+        let field = NSTextField(frame:NSRect(x:0,y:0,width:255,height:24))
+        field.placeholderString = "昵称（最多 16 个字符）"
+        field.stringValue = names[key] ?? ""
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.window.level = .statusBar
+        alert.addButton(withTitle:"保存")
+        alert.addButton(withTitle:"取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = String(field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).prefix(16))
+        names[key] = name.isEmpty ? nil : name
+        UserDefaults.standard.set(names,forKey:"accountNicknames")
+        onNicknameChange?()
     }
     @Published var tab = 0
     @Published var query = ""
@@ -65,11 +127,9 @@ private struct BannerShadow: View {
 
 struct Receipt: View {
     let current: Usage, cumulative: Usage
-    let plan: Bool
-    init(s: Summary, turn: Turn, plan:Bool) {
-        self.plan = plan
-        current = s.turns[turn] ?? Usage()
-        cumulative = s.sessions[turn.session] ?? Usage()
+    init(s: Summary) {
+        current = s.latest.flatMap { s.turns[$0] } ?? Usage()
+        cumulative = s.latest.flatMap { s.sessions[$0.session] } ?? Usage()
     }
     var body: some View {
         VStack(spacing:7) {
@@ -94,7 +154,7 @@ struct Receipt: View {
             Text(usage.map { Usage.compact($0.total) } ?? "总计").fontWeight(.semibold)
                 .frame(width:47,alignment:.trailing)
                 .help(usage?.count ?? "总计")
-            Text(usage?.money(plan:plan) ?? (plan ? "套餐≈" : "API"))
+            Text(usage?.money ?? "成本≈").help(usage?.costHelp ?? "按周额度分摊订阅成本")
                 .fontWeight(.medium).frame(maxWidth:.infinity,alignment:.trailing)
         }.lineLimit(1).minimumScaleFactor(0.72)
     }
@@ -204,9 +264,11 @@ final class FloatingPanel: NSPanel {
 // Keep the native title bar outside the scrollable content, even on short displays.
 final class DashboardPanel: NSWindow {
     init(store:Store, monitor:PriceMonitor) {
-        super.init(contentRect:NSRect(x:0,y:0,width:532,height:640),
+        super.init(contentRect:NSRect(x:0,y:0,width:548,height:708),
                    styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         title = "Codex 用量"
+        titlebarAppearsTransparent = true
+        backgroundColor = MeterStyle.canvas
         isReleasedWhenClosed = false
         isMovable = true
         hidesOnDeactivate = false
@@ -262,6 +324,52 @@ final class App: NSObject, NSApplicationDelegate {
     var dashboard: DashboardPanel!
     let queue = DispatchQueue(label:"local.codex.meter",qos:.utility)
     var item: NSStatusItem!
+    private let smoke = CommandLine.arguments.contains("--smoke-test")
+    private var receiptOpen = UserDefaults.standard.bool(forKey:"receiptOpen") {
+        didSet {
+            if !smoke { UserDefaults.standard.set(receiptOpen,forKey:"receiptOpen") }
+        }
+    }
+    private var simulatedForeground = true
+    private var codexVisible:Bool {
+        if smoke { return simulatedForeground }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier == "com.openai.codex", !app.isHidden,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String:Any]] else { return false }
+        // A minimized Electron app can remain active with only menus or helper windows.
+        return windows.contains { window in
+            guard window[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier,
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  let alpha = window[kCGWindowAlpha as String] as? Double, alpha > 0,
+                  let bounds = window[kCGWindowBounds as String] as? [String:Double],
+                  let width = bounds["Width"], let height = bounds["Height"] else { return false }
+            return width >= 200 && height >= 120
+        }
+    }
+
+    @objc private func workspaceChanged(_ notification:Notification) {
+        syncReceipt()
+    }
+
+    private func syncReceipt(refresh:Bool = false) {
+        guard store.ready, receiptOpen else { return }
+        guard codexVisible else {
+            if panel?.isVisible == true { panel?.orderOut(nil) }
+            return
+        }
+        if refresh || panel?.isVisible != true { renderReceipt(store.data) }
+    }
+
+    private var refreshDesktop: (() -> Void)?
+    @objc private func appLaunched(_ notification:Notification) {
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        desktopLaunched(app?.bundleIdentifier)
+    }
+    private func desktopLaunched(_ identifier:String?) {
+        guard identifier == "com.openai.codex" else { return }
+        refreshDesktop?()
+    }
     var panel: NSPanel?
     var notice: NSPanel?
     weak var priceDetails: NSButton?
@@ -269,15 +377,15 @@ final class App: NSObject, NSApplicationDelegate {
         notice?.orderOut(nil)
         notice = nil
     }
-    @objc func openPrices() {
+    @objc func openMessages() {
         closeNotice()
-        store.tab = 3
+        store.tab = 4
         if dashboard.isVisible && !dashboard.isMiniaturized { dashboard.makeKeyAndOrderFront(nil) } else { toggle() }
     }
     func showNotice(_ changes:[String]) {
         guard let screen = panel?.screen ?? NSScreen.main else { return }
         let close = NSButton(title:"关闭",target:self,action:#selector(closeNotice))
-        let details = NSButton(title:"查看价格",target:self,action:#selector(openPrices))
+        let details = NSButton(title:"查看消息",target:self,action:#selector(openMessages))
         priceDetails = details
         let view = NSHostingView(rootView:PriceNotice(changes:changes,close:close,details:details))
         let size = view.fittingSize
@@ -299,13 +407,14 @@ final class App: NSObject, NSApplicationDelegate {
         notice = window
     }
     weak var dismissButton: NotificationCloseButton?
+    private var quotaTimer:Timer?
     var timer: DispatchSourceTimer!
     var monitor: PriceMonitor!
     func refreshTitle() {
-        item.button?.title = (store.plan ? " ≈" : " ")+store.data.today.money(plan:store.plan)+(monitor.book.unread ? " •" : "")
+        item.button?.title = " ≈"+store.data.today.money+(monitor.hasUpdates ? " •" : "")
         let s = store.data
-        let label = s.scope == Account.all ? "全部账号" : s.accountLabel(s.scope == Account.current ? s.signedIn : s.scope)
-        item.button?.toolTip = label+" · 今日 "+s.today.count+" tokens"+(monitor.book.unread ? " · 有价格更新" : "")
+        let label = s.scope == Account.all ? "全部账号" : store.accountLabel(s.scope == Account.current ? s.signedIn : s.scope)
+        item.button?.toolTip = s.today.costHelp+"\n"+label+" · 今日 "+s.today.count+" tokens"+(monitor.hasUpdates ? " · 有价格或优惠更新" : "")
     }
     func applicationDidFinishLaunching(_ notification:Notification) {
         guard let url = Bundle.main.url(forResource:"prices",withExtension:"json"),
@@ -316,6 +425,10 @@ final class App: NSObject, NSApplicationDelegate {
         monitor = PriceMonitor(seed:prices,directory:directory)
         let meter = Meter(home:home,prices:prices,tierCache:directory.appendingPathComponent("turn-speeds.json"),
                           archiveDirectory:directory.appendingPathComponent("usage-v1"))
+        meter.monthlyFees = Subscription.load()
+        store.onFees = { [weak self] fees in
+            self?.queue.async { meter.monthlyFees = fees }
+        }
         store.selectAccount = { [weak self] key in
             self?.queue.async { meter.selectAccount(key) }
         }
@@ -331,10 +444,14 @@ final class App: NSObject, NSApplicationDelegate {
         item.button?.title = " …"
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        store.onModeChange = { [weak self] in
+        store.onNicknameChange = { [weak self] in
             guard let self else { return }
             self.refreshTitle()
-            self.renderReceipt(self.store.data,allowOpen:false)
+        }
+        store.showReceipt = { [weak self] in
+            guard let self else { return }
+            self.receiptOpen = true
+            self.syncReceipt(refresh:true)
         }
         dashboard = DashboardPanel(store:store,monitor:monitor)
         timer = DispatchSource.makeTimerSource(queue:queue)
@@ -359,11 +476,58 @@ final class App: NSObject, NSApplicationDelegate {
             s.alerts = [t]
             update(s, testing:true)
             let first = panel
-            store.plan = true
+            precondition(abs(first!.frame.width - 380) < 1)
+            let location = first!.frame.origin
+            simulatedForeground = false
+            syncReceipt()
+            precondition(receiptOpen && !first!.isVisible && first!.childWindows?.first?.isVisible == false)
+            update(s,testing:true)
+            precondition(!first!.isVisible)
+            simulatedForeground = true
+            syncReceipt()
+            precondition(panel === first && first!.isVisible && first!.frame.origin == location)
+            precondition(first!.childWindows?.first?.isVisible == true)
+            dismissReceipt()
+            simulatedForeground = false
+            syncReceipt()
+            simulatedForeground = true
+            syncReceipt()
+            precondition(panel == nil)
+            simulatedForeground = false
+            update(s,testing:true)
+            precondition(receiptOpen && panel == nil)
+            simulatedForeground = true
+            syncReceipt()
+            let restoredPanel = panel
+            precondition(restoredPanel?.isVisible == true)
+            print("foreground, shadow, hidden updates, deferred opening and manual dismissal passed")
+            var empty = Summary()
+            empty.signedIn = Account.key("second")
+            refreshDesktop = { [weak self] in self?.update(empty,testing:true) }
+            desktopLaunched("com.openai.codex")
+            let cleared = panel?.contentView as? NSHostingView<FloatingReceipt>
+            precondition(store.data.signedIn == empty.signedIn && panel === restoredPanel && panel?.isVisible == true)
+            precondition(cleared?.rootView.receipt.current.total == 0 && cleared?.rootView.receipt.cumulative.total == 0)
+            panel?.orderOut(nil)
+            panel = nil
+            desktopLaunched("com.openai.codex")
+            precondition(panel?.isVisible == true)
+            dismissReceipt()
+            desktopLaunched("com.openai.codex")
+            precondition(panel == nil)
+            store.showReceipt?()
+            precondition(panel?.isVisible == true)
+            print("switch, restore, dismiss and reopen passed")
+            refreshDesktop = nil
+            s.alerts = []
+            update(s,testing:true)
+            let firstRestored = panel
             let floating = panel?.contentView as? NSHostingView<FloatingReceipt>
-            precondition(floating?.rootView.receipt.plan == true && panel === first)
-            store.plan = false
-            precondition(floating?.rootView.receipt.plan == false && panel === first)
+            precondition(floating?.rootView.receipt.current.money == "参考 $0.146" && panel === firstRestored)
+            precondition(Usage(input:10,usd:9,subscriptionUSD:0.25,subscriptionTokens:10).money == "$0.250")
+            precondition(Usage(input:10,usd:9,subscriptionUSD:0.25,subscriptionTokens:5).money == "$0.250*")
+            precondition(Usage(usd:9,eligibleUSD:6).money == "$5.000")
+            precondition(Usage(usd:9,eligibleUSD:9).money == "$3.000")
             monitor.onNotice?(["显示测试 · 模拟调价，未修改实际价格"])
             DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [self] in
                 guard let notice, let panel else { preconditionFailure() }
@@ -384,11 +548,12 @@ final class App: NSObject, NSApplicationDelegate {
                 let priceShadow = notice.childWindows?.first
                 priceDetails?.performClick(nil)
                 precondition(priceShadow?.isVisible == false)
-                precondition(!notice.isVisible && store.tab == 3)
+                precondition(!notice.isVisible && store.tab == 4)
+                store.tab = 5
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.6) { [self] in
                     let window = dashboard!
                     let area = window.screen!.visibleFrame
-                    print("prices",window.isVisible,"rates",monitor.book.versions.last?.rates.count ?? 0)
+                    print("messages",window.isVisible,"rates",monitor.book.versions.last?.rates.count ?? 0)
                     print("dashboard",window.frame,"visible area",area)
                     precondition(window.isVisible && window.isMovable && window.styleMask.contains(.titled))
                     precondition(area.contains(window.frame))
@@ -435,7 +600,7 @@ final class App: NSObject, NSApplicationDelegate {
             s.alerts = [next]
             update(s, testing:true)
             DispatchQueue.main.asyncAfter(deadline:.now()+8.5) { [self] in
-                let held = panel === first && panel?.isVisible == true && dismissButton?.window === panel
+                let held = panel === firstRestored && panel?.isVisible == true && dismissButton?.window === panel
                 let synced = view?.rootView.receipt.current.total == 200 && view?.rootView.receipt.cumulative.total == 34200
                 if let button = dismissButton, let panel {
                     func hover(_ type:NSEvent.EventType) {
@@ -459,33 +624,71 @@ final class App: NSObject, NSApplicationDelegate {
             }
             return
         }
+        refreshDesktop = { [weak self] in
+            self?.queue.async { meter.desktopRestarted() }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(appLaunched(_:)),
+            name:NSWorkspace.didLaunchApplicationNotification,object:nil)
+        for event in [NSWorkspace.didActivateApplicationNotification,NSWorkspace.didHideApplicationNotification,
+                      NSWorkspace.didTerminateApplicationNotification,NSWorkspace.activeSpaceDidChangeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(workspaceChanged(_:)),
+                                                              name:event,object:nil)
+        }
+        // Minimize and last-window close need not change the active app or produce a log event.
+        let visibilityTimer = Timer(timeInterval:0.4,repeats:true) { [weak self] _ in self?.syncReceipt() }
+        visibilityTimer.tolerance = 0.08
+        RunLoop.main.add(visibilityTimer,forMode:.common)
+        NotificationCenter.default.addObserver(self,selector:#selector(didRestoreDashboard),
+            name:NSWindow.didDeminiaturizeNotification,object:dashboard)
+        quotaTimer = Timer.scheduledTimer(withTimeInterval:15,repeats:true) { [weak self] _ in
+            self?.refreshQuota(interval:300)
+        }
         timer.resume()
         monitor.start()
     }
+    @objc private func didRestoreDashboard() { refreshQuota(interval:0) }
+    private func refreshQuota(interval:TimeInterval) {
+        guard !smoke, dashboard.isVisible, !dashboard.isMiniaturized,
+              store.data.scope != Account.all else { return }
+        store.quota.refresh(interval:interval)
+    }
     @objc func toggle() {
         if dashboard.isVisible && !dashboard.isMiniaturized { dashboard.orderOut(nil) }
-        else if let button = item.button { dashboard.present(from:button) }
+        else if let button = item.button {
+            let restoring = dashboard.isMiniaturized
+            dashboard.present(from:button)
+            if !restoring { refreshQuota(interval:0) }
+        }
     }
     func update(_ s: Summary, testing: Bool = false) {
-        if s.signedIn != store.data.signedIn || s.scope != store.data.scope {
+        let loginChanged = store.ready && s.signedIn != store.data.signedIn
+        let changed = !store.ready || loginChanged || s.scope != store.data.scope
+        if changed {
+            store.quota.select(s.quotaKey)
             store.query = ""
+        }
+        if !testing {
+            store.rememberName(s)
+            store.quota.record(s.quotas)
         }
         store.data = s
         store.ready = true
+        if loginChanged && !testing && !smoke { store.quota.refresh() }
+        else if changed { refreshQuota(interval:0) }
+        else if !s.alerts.isEmpty { refreshQuota(interval:60) }
         refreshTitle()
-        renderReceipt(s,allowOpen:(store.notices || testing) && !s.alerts.isEmpty)
+        if !receiptOpen && (store.notices || testing) && !s.alerts.isEmpty { receiptOpen = true }
+        syncReceipt(refresh:true)
     }
-    private func renderReceipt(_ s:Summary, allowOpen:Bool) {
-        guard let turn = s.latest else {
-            dismissReceipt()
-            return
-        }
-        let receipt = Receipt(s:s,turn:turn,plan:store.plan)
+    private func renderReceipt(_ s:Summary) {
+        // A temporary gap in the account or route must never dismiss the panel or expose stale totals.
+        let receipt = Receipt(s:s)
         if let view = panel?.contentView as? NSHostingView<FloatingReceipt>, let button = dismissButton {
             view.rootView = FloatingReceipt(receipt:receipt,button:button)
+            if panel?.isVisible == false { panel?.orderFrontRegardless() }
             return
         }
-        guard allowOpen, let screen = NSScreen.main else { return }
+        guard let screen = NSScreen.main else { return }
         let button = NotificationCloseButton(frame:.zero)
         button.isBordered = false
         button.isHidden = true
@@ -516,6 +719,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     @objc func dismissReceipt() {
+        receiptOpen = false
         panel?.orderOut(nil)
         panel = nil
     }

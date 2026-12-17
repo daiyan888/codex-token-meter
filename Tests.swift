@@ -98,6 +98,19 @@ import SQLite3
         select(UUID().uuidString)
         let empty = viewer.poll()!
         precondition(empty.latest?.id == "" && empty.turns[empty.latest!] == nil)
+        let times = #"{"[\"local\",\"\#(a)\"]":99}"#
+        execute("UPDATE settings SET value='\(times)' WHERE key='thread-user-activity-times-v1'")
+        var resumedRoute = DesktopRoute()
+        precondition(resumedRoute.refresh(home:dir) && resumedRoute.session == a)
+        precondition(!resumedRoute.refresh(home:dir) && resumedRoute.session == a)
+        sidebar(b)
+        precondition(resumedRoute.refresh(home:dir) && resumedRoute.session == b)
+        let news = Data(#"[{"id":"2131602423676641488","summary":"额度重置","published":1},{"id":"2131602423676641488","summary":"重复","published":1},{"id":"bad/path","summary":"忽略","published":2}]"#.utf8)
+        let posts = try TiboPost.read(news)
+        precondition(posts.count == 1 && posts[0].link.host == "x.com")
+        try checkQuota()
+        try checkCalibration()
+        checkAnalysis()
         try checkPricing(seed:prices,directory:dir)
         checkAllowance(prices)
         checkSchedule(prices)
@@ -115,8 +128,14 @@ import SQLite3
         precondition(restarted.poll()?.conversationStarted == nil)
         print("PASS")
         if CommandLine.arguments.contains("--local") {
-            let local = Meter(home:fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex"),prices:prices)
+            let cache = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Codex Token Meter/turn-speeds.json")
+            let copy = dir.appendingPathComponent("tiers-copy.json")
+            if fm.fileExists(atPath:cache.path) { try fm.copyItem(at:cache,to:copy) }
+            let local = Meter(home:fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex"),prices:prices,tierCache:copy)
             let s = local.poll()!
+            print("analysis",s.analysis.results,s.analysis.days.compactMap(\.used))
+            print("today",s.today.equivalentUSD,s.today.weeklyLabel,s.today.weeklyHelp)
+            print("current plan",s.plans[s.signedIn] ?? "unknown")
             print("eligible",s.all.eligibleTokens,"API",s.all.usd,"plan",s.all.equivalentUSD)
             if let t = s.latest, let u = s.sessions[t.session] { print("selected",u.total,u.eligibleTokens,u.usd,u.equivalentUSD) }
             print("logs",local.logs.count,"errors",s.errors,"alerts",s.alerts.count,"total",s.all.total,"today",s.today.total,"priced",s.all.total-s.all.unknown)
@@ -151,6 +170,18 @@ func checkAccounts(prices:Prices,dir:URL) throws {
     let first = meter.poll()!
     precondition(first.accounts.count == 2 && first.signedIn == Account.key("first"))
     precondition(first.all.total == 3000000 && first.all.equivalentUSD == 8 && first.sessions["b"] == nil)
+    func profile(_ id:String, _ name:String) throws -> Summary? {
+        let claims = #"{"name":"\#(name)","https://api.openai.com/auth":{"chatgpt_account_id":"\#(id)"}}"#
+        let encoded = Data(claims.utf8).base64EncodedString().replacingOccurrences(of:"=",with:"")
+        let fixture = #"{"tokens":{"account_id":"first","id_token":"test.\#(encoded).test"}}"#
+        try Data(fixture.utf8).write(to:home.appendingPathComponent("auth.json"),options:.atomic)
+        return meter.poll()
+    }
+    let named = try profile("first","小林")
+    precondition(named?.displayName == "小林" && named?.all == first.all)
+    let mismatch = try profile("other","小林")
+    precondition(mismatch?.displayName == nil && mismatch?.signedIn == first.signedIn)
+    try login("first")
     meter.selectAccount(Account.key("second"))
     let other = meter.poll()!
     precondition(other.sessions["a"]?.total == 1000000 && other.projects["/test"]?.total == 3000000)
@@ -175,4 +206,175 @@ func checkAccounts(prices:Prices,dir:URL) throws {
     precondition(restored.scan()!.all.total == 4000000)
     restored.selectAccount(Account.all)
     precondition(restored.poll()!.all.total == 7000000)
+
+    // Account B continues A's thread. Only the new turn moves, including after a replay.
+    try login("second")
+    let switched = Meter(home:home,prices:prices,startup:.distantPast,archiveDirectory:snapshots)
+    _ = switched.poll()
+    func appendTurn(_ id:String,_ total:Int,_ plan:String) throws {
+        let stamp = Log.parser.string(from:Date().addingTimeInterval(1))
+        let events = [
+            #"{"type":"task_started","turn_id":"\#(id)","turn_attribution":{"turn_trigger":"composer"}}"#,
+            #"{"type":"token_count","rate_limits":{"plan_type":"\#(plan)"},"info":{"total_token_usage":{"input_tokens":\#(total),"output_tokens":0}}}"#,
+            #"{"type":"task_complete","turn_id":"\#(id)"}"#
+        ]
+        let file = try FileHandle(forWritingTo:root.appendingPathComponent("a.jsonl"))
+        defer { try? file.close() }
+        try file.seekToEnd()
+        for payload in events {
+            let line = #"{"timestamp":"\#(stamp)","type":"event_msg","payload":\#(payload)}"#
+            try file.write(contentsOf:Data((line+"\n").utf8))
+        }
+    }
+    try appendTurn("continued",4000123,"plus")
+    let resumed = switched.scan()!
+    precondition(resumed.alerts == [Turn(session:"a",id:"continued")])
+    precondition(resumed.all.total == 3000123 && resumed.plans[Account.key("second")] == "Plus")
+    precondition(resumed.plans[Account.key("first")] == "Pro")
+    switched.apply([])
+    let replay = switched.poll()!
+    switched.desktopRestarted()
+    let reopened = switched.poll()!
+    precondition(reopened.all == resumed.all && reopened.alerts.isEmpty && reopened.latest == resumed.latest)
+    precondition(replay.all == resumed.all && replay.alerts.isEmpty)
+    try login("first")
+    precondition(switched.poll()!.all.total == 4000000)
+    try appendTurn("returned",4000133,"pro")
+    let returned = switched.scan()!
+    precondition(returned.all.total == 4000010 && returned.alerts.count == 1)
+    let reboot = Meter(home:home,prices:prices,archiveDirectory:snapshots)
+    precondition(reboot.poll()!.all.total == 4000010)
+    reboot.selectAccount(Account.all)
+    precondition(reboot.poll()!.all.total == 7000133)
+}
+
+func checkQuota() throws {
+    var selected = Summary()
+    selected.signedIn = Account.key("first")
+    precondition(selected.quotaKey == selected.signedIn)
+    selected.scope = Account.key("second")
+    precondition(selected.quotaKey == selected.scope)
+    selected.scope = Account.all
+    precondition(selected.quotaKey == Account.all)
+    let limits:Object = ["limit_id":"codex","primary":["used_percent":25.0,"window_minutes":300,"resets_at":1797901316.0]]
+    let snapshot = QuotaSnapshot.fromLog(limits,at:Date())!
+    let stored = try JSONDecoder().decode(QuotaSnapshot.self,from:JSONEncoder().encode(snapshot))
+    precondition(stored.windows.first?.remaining == 75 && stored.windows.first?.label == "5 小时")
+    precondition(QuotaSnapshot.fromLog(["limit_id":"other"],at:Date()) == nil)
+    let key = Account.key("test")
+    let data = Data(#"{"accountId":"test","rateLimits":{"limitId":"other","primary":{"usedPercent":95}},"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1797901316},"secondary":{"usedPercent":100,"windowDurationMins":10080}}}}"#.utf8)
+    let windows = try QuotaReader.decode(data,account:key)
+    precondition(windows.count == 2 && windows[0].remaining == 75 && windows[0].label == "5 小时")
+    precondition(windows[0].reset?.timeIntervalSince1970 == 1797901316)
+    precondition(windows[1].remaining == 0 && windows[1].label == "每周" && windows[1].reset == nil)
+    let weekly = Data(#"{"accountId":"test","rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":10080}}}"#.utf8)
+    let only = try QuotaReader.decode(weekly,account:key)
+    precondition(only.count == 1 && only[0].remaining == 100)
+    for invalid in [Data(),Data("{}".utf8),Data(#"{"accountId":"test","rateLimits":{}}"#.utf8)] {
+        precondition((try? QuotaReader.decode(invalid,account:key)) == nil)
+    }
+    precondition((try? QuotaReader.decode(data,account:Account.key("other"))) == nil)
+}
+
+func checkCalibration() throws {
+    let now = Date(timeIntervalSince1970:1800000000)
+    func fixture(_ id:String,_ account:String,_ count:Int, split:String = "") -> UsageSnapshot {
+        let log = Log()
+        log.id = id
+        log.session = id
+        log.account = account
+        log.primary = true
+        for i in 0..<count {
+            let second = i >= 11
+            let date = now.addingTimeInterval(Double(i-100) - (split == "gap" && !second ? 3600 : 0))
+            let reset = now.timeIntervalSince1970 + (second && split == "reset" ? 604800 : 3600)
+            let limits:Object = ["limit_id":"codex","plan_type":second && split == "plan" ? "plus":"pro",
+                "primary":["used_percent":i/5,"window_minutes":10080,"resets_at":reset] as Object,
+                "credits":["has_credits":true,"unlimited":false],"rate_limit_reached_type":NSNull()]
+            let u = Usage(input:1000,usd:0.1)
+            let point = QuotaObservation(date:date,turn:second && split == "account" ? "other":"t",
+                model:second && split == "model" ? "b":"a",usage:u,limits:limits,rate:[100,1,10,0])
+            log.observations.append(point)
+            log.buckets[point.key] = log.buckets[point.key,default:Usage()] + u
+        }
+        return UsageSnapshot(log,owners:["other":"another"])
+    }
+    func estimate(_ snapshot:UsageSnapshot,_ model:WeeklyCalibration) -> Usage {
+        snapshot.buckets.reduce(Usage()) { $0 + model.estimate($1.value,log:snapshot,key:$1.key) }
+    }
+    let full = fixture("main","a",21)
+    let stored = try PropertyListDecoder().decode(UsageSnapshot.self,from:PropertyListEncoder().encode(full))
+    precondition(stored == full)
+    let long = fixture("long","a",51)
+    let validation = WeeklyCalibration(records:["long":long],now:now).reports["a"]!.results[0]
+    precondition(validation.tests == 6 && validation.error! < 0.00001 && validation.confidence == "低")
+    var dense = long
+    dense.observations = (0..<51).map { i in
+        let used = i < 30 ? i/5 : 6+(i-30)/2
+        let window:Object = ["window_minutes":10080,"used_percent":used,"resets_at":now.timeIntervalSince1970+3600]
+        let limits:Object = ["limit_id":"codex","plan_type":"pro","primary":window,
+            "credits":["has_credits":false,"unlimited":false],"rate_limit_reached_type":NSNull()]
+        let date = Calendar.current.startOfDay(for:now).addingTimeInterval(Double(i)*80-86400)
+        return QuotaObservation(date:date,turn:"t",model:"a",usage:Usage(input:1000,usd:0.1),limits:limits)
+    }
+    dense.buckets = [dense.observations!.first!.key:Usage(input:51000,usd:5.1)]
+    let daily = WeeklyCalibration(records:["long":dense],now:now,monthlyFees:["a/pro":200])
+    precondition(abs(estimate(dense,daily).equivalentUSD - 200.0*12/52*0.16) < 1e-8)
+    let other = fixture("other","b",11)
+    let model = WeeklyCalibration(records:["main":stored,"other":other],now:now)
+    let usage = estimate(full,model)
+    precondition(abs((usage.weeklyEstimate ?? 0)-4) < 0.00001 && usage.coveredTokens == 21000)
+    precondition(estimate(other,model).weeklyEstimate == nil)
+    let paid = WeeklyCalibration(records:["main":stored,"other":other],now:now,
+                                 monthlyFees:["a/pro":500,"b/pro":200])
+    let first = estimate(full,paid), second = estimate(other,paid)
+    precondition(abs(first.equivalentUSD - 500.0*12/52*0.04) < 1e-8)
+    precondition(abs(second.equivalentUSD - 200.0*12/52*0.02) < 1e-8)
+    precondition(abs(first.originalUSD - 2.1) < 1e-8 && first.subscriptionTokens == first.total)
+    precondition(abs((first+second).equivalentUSD-first.equivalentUSD-second.equivalentUSD) < 1e-8)
+    let partialCost = first + Usage(input:1000,usd:8)
+    precondition(partialCost.equivalentUSD == first.equivalentUSD && partialCost.partialCost)
+    let wrong = WeeklyCalibration(records:["main":full],now:now,monthlyFees:["a/promax":500,"a/pro":-2])
+    precondition(estimate(full,wrong).subscriptionUSD == nil && usage.subscriptionUSD == nil)
+    precondition(Subscription.key("a","Pro Max") == "a/promax")
+    let concurrent = fixture("other","a",21)
+    let shared = WeeklyCalibration(records:["main":full,"other":concurrent],now:now,monthlyFees:["a/pro":500])
+    let combined = estimate(full,shared) + estimate(concurrent,shared)
+    precondition(abs(combined.equivalentUSD-first.equivalentUSD) < 1e-8)
+    let reset = fixture("main","a",21,split:"reset")
+    let split = WeeklyCalibration(records:["main":reset],now:now,monthlyFees:["a/pro":500])
+    precondition(abs(estimate(reset,split).equivalentUSD-first.equivalentUSD) < 1e-8)
+    precondition((usage + Usage(input:1)).weeklyLabel.hasSuffix("*"))
+    for split in ["gap","reset","plan","account","model"] {
+        let partial = fixture("main","a",21,split:split)
+        precondition(estimate(partial,WeeklyCalibration(records:["main":partial],now:now)).weeklyEstimate == nil)
+    }
+    precondition(estimate(full,WeeklyCalibration(records:["main":full],now:now.addingTimeInterval(29*86400))).weeklyEstimate == nil)
+}
+
+func checkAnalysis() {
+    let calendar = Calendar.current
+    let now = calendar.startOfDay(for:Date()).addingTimeInterval(36000)
+    let reset = now.addingTimeInterval(2*86400).timeIntervalSince1970
+    func point(_ days:Int,_ hour:Int,_ percent:Int,_ shift:Double = 0) -> QuotaObservation {
+        let date = calendar.date(byAdding:.day,value:-days,to:now)!.addingTimeInterval(Double(hour)*3600)
+        let window:Object = ["window_minutes":10080,"resets_at":reset+shift,"used_percent":percent]
+        return QuotaObservation(date:date,turn:"t",model:"test",usage:Usage(input:100),
+            limits:["limit_id":"codex","primary":window,"plan_type":"pro"])
+    }
+    let sparse = [point(6,0,0),point(5,0,35),point(5,2,1,86400),point(4,0,20),point(4,2,10)]
+    let recent = [point(3,0,10),point(3,2,20),point(2,0,20),point(2,2,30),
+                  point(1,0,30),point(1,2,40),point(1,3,39),point(0,0,50)]
+    let analysis = QuotaAnalysis(samples:sparse+recent,results:[],now:now)
+    precondition(analysis.days.count == 7 && analysis.days.compactMap(\.used) == [10,10,10])
+    precondition(analysis.average == 10 && QuotaAnalysis(samples:sparse,results:[],now:now).average == nil)
+    let week = QuotaWindow(usedPercent:50,windowDurationMins:10080,resetsAt:reset)
+    let ok = analysis.forecast(week:week,stamp:now,now:now)!
+    precondition(ok.remaining == 30 && !ok.willRunOut && ok.daysLeft == 2)
+    let low = QuotaWindow(usedPercent:95,windowDurationMins:10080,resetsAt:reset)
+    let warning = analysis.forecast(week:low,stamp:now,now:now)!
+    precondition(warning.remaining == 0 && warning.willRunOut && warning.daysLeft == 0.5)
+    precondition(analysis.forecast(week:week,stamp:now.addingTimeInterval(-1900),now:now) == nil)
+    precondition(analysis.forecast(week:week,stamp:now,now:now.addingTimeInterval(3*86400)) == nil)
+    precondition(analysis.forecast(week:nil,stamp:now,now:now) == nil)
 }
