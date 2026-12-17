@@ -110,6 +110,22 @@ import SQLite3
         precondition(posts.count == 1 && posts[0].link.host == "x.com")
         try checkQuota()
         try checkCalibration()
+        let suite = "meter.checks."+UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let sampled = Meter(home:dir,prices:prices)
+        let stamp = Date()
+        for i in 0...2 {
+            let window = QuotaWindow(usedPercent:i == 0 ? 8 : 12,windowDurationMins:10080,resetsAt:stamp.timeIntervalSince1970+3600)
+            let snapshot = QuotaSnapshot(windows:[window],date:stamp.addingTimeInterval(Double(i-2)*600))
+            sampled.recordCheck(account:"example",snapshot:snapshot,defaults:defaults)
+        }
+        let reopened = Meter(home:dir,prices:prices)
+        reopened.restoreReadings(defaults:defaults)
+        reopened.selectAccount("example")
+        precondition(reopened.scan(force:true)?.analysis.devices?.external == 4)
+        reopened.selectAccount("another")
+        precondition(reopened.scan(force:true)?.analysis.devices == nil)
         checkAnalysis()
         try checkPricing(seed:prices,directory:dir)
         checkAllowance(prices)
@@ -319,7 +335,13 @@ func checkCalibration() throws {
     }
     dense.buckets = [dense.observations!.first!.key:Usage(input:51000,usd:5.1)]
     let daily = WeeklyCalibration(records:["long":dense],now:now,monthlyFees:["a/pro":200])
-    precondition(abs(estimate(dense,daily).equivalentUSD - 200.0*12/52*0.16) < 1e-8)
+    // A 16-point account change must not force 16 points onto this machine.
+    let local = estimate(dense,daily)
+    precondition(abs((local.weeklyEstimate ?? 0)-10.2) < 1e-8)
+    precondition(abs(local.equivalentUSD - 200.0*12/52*0.102) < 1e-8)
+    let attribution = daily.reports["a"]!.devices!
+    precondition(attribution.latest.used == 16 && abs(attribution.unresolved-5.8) < 1e-8)
+    precondition(attribution.external == 0 && abs(attribution.cost-local.equivalentUSD) < 1e-8)
     let other = fixture("other","b",11)
     let model = WeeklyCalibration(records:["main":stored,"other":other],now:now)
     let usage = estimate(full,model)
@@ -329,9 +351,15 @@ func checkCalibration() throws {
                                  monthlyFees:["a/pro":500,"b/pro":200])
     let first = estimate(full,paid), second = estimate(other,paid)
     precondition(abs(first.equivalentUSD - 500.0*12/52*0.04) < 1e-8)
-    precondition(abs(second.equivalentUSD - 200.0*12/52*0.02) < 1e-8)
+    precondition(second.subscriptionUSD == nil && second.weeklyEstimate == nil)
+    precondition(paid.reports["b"]!.devices!.unresolved == 2)
     precondition(abs(first.originalUSD - 2.1) < 1e-8 && first.subscriptionTokens == first.total)
-    precondition(abs((first+second).equivalentUSD-first.equivalentUSD-second.equivalentUSD) < 1e-8)
+    precondition((first+second).equivalentUSD == first.equivalentUSD)
+    let pricedB = fixture("other","b",21)
+    let both = WeeklyCalibration(records:["main":stored,"other":pricedB],now:now,monthlyFees:["a/pro":500,"b/pro":200])
+    let billed = estimate(pricedB,both)
+    precondition(abs(billed.equivalentUSD - 200.0*12/52*0.04) < 1e-8)
+    precondition(abs((first+billed).equivalentUSD-first.equivalentUSD-billed.equivalentUSD) < 1e-8)
     let partialCost = first + Usage(input:1000,usd:8)
     precondition(partialCost.equivalentUSD == first.equivalentUSD && partialCost.partialCost)
     let wrong = WeeklyCalibration(records:["main":full],now:now,monthlyFees:["a/promax":500,"a/pro":-2])
@@ -343,7 +371,30 @@ func checkCalibration() throws {
     precondition(abs(combined.equivalentUSD-first.equivalentUSD) < 1e-8)
     let reset = fixture("main","a",21,split:"reset")
     let split = WeeklyCalibration(records:["main":reset],now:now,monthlyFees:["a/pro":500])
-    precondition(abs(estimate(reset,split).equivalentUSD-first.equivalentUSD) < 1e-8)
+    precondition(estimate(reset,split).subscriptionUSD == nil)
+    precondition(split.reports["a"]!.devices!.external == 0)
+    func reading(_ seconds:Double,_ used:Double,_ shift:Double = 0) -> WeekReading {
+        WeekReading(date:now.addingTimeInterval(seconds),reset:now.timeIntervalSince1970+3600+shift,used:used)
+    }
+    let idle = [reading(600,4),reading(1200,9),reading(1800,9)]
+    func check(_ checks:[WeekReading],valid:Bool = true) -> DeviceSplit {
+        WeeklyCalibration(records:["main":stored,"other":pricedB],now:now.addingTimeInterval(2000),
+            monthlyFees:["a/pro":500],readings:["a":checks],reliableLogs:valid).reports["a"]!.devices!
+    }
+    let idleResult = check(idle)
+    precondition(idleResult.external == 5 && abs(idleResult.local-4) < 1e-8)
+    precondition(abs(idleResult.cost-first.equivalentUSD) < 1e-8)
+    precondition(check(Array(idle.prefix(2))).external == 0)
+    precondition(check(idle,valid:false).external == 0)
+    precondition(check([reading(0,4),reading(600,9),reading(1200,9)]).external == 0)
+    precondition(check([reading(600,4),reading(1200,9),reading(1800,4)]).external == 0)
+    precondition(check([reading(600,4),reading(1200,9,604800),reading(1800,9,604800)]).external == 0)
+    let gap = [reading(-3600,0),reading(600,4),reading(1200,4)]
+    precondition(check(gap).external == 0)
+    let only = WeeklyCalibration(records:[:],now:now.addingTimeInterval(2000),readings:["other":idle])
+    let remote = only.reports["other"]!.devices!
+    precondition(remote.local == 0 && remote.cost == 0 && remote.external == 5 && remote.unresolved == 4)
+    precondition(only.reports["a"] == nil)
     precondition((usage + Usage(input:1)).weeklyLabel.hasSuffix("*"))
     for split in ["gap","reset","plan","account","model"] {
         let partial = fixture("main","a",21,split:split)

@@ -341,6 +341,36 @@ final class Meter {
         route = DesktopRoute()
         needsScan = true
     }
+    private var readings = [String:[WeekReading]]()
+    private static let readingKey = "accountWeeklyChecksV3"
+    func restoreReadings(defaults:UserDefaults = .standard) {
+        if let data = defaults.data(forKey:Self.readingKey),
+           let saved = try? JSONDecoder().decode([String:[WeekReading]].self,from:data) {
+            readings = saved
+        }
+    }
+    func recordCheck(account:String,snapshot:QuotaSnapshot,defaults:UserDefaults = .standard) {
+        guard account != Account.unknown, account != Account.all,
+              let week = snapshot.windows.first(where:{ $0.windowDurationMins == 10080 }),
+              let reset = week.resetsAt, reset > snapshot.date.timeIntervalSince1970,
+              (0...100).contains(week.usedPercent),
+              snapshot.date > (readings[account]?.last?.date ?? .distantPast) else { return }
+        let point = WeekReading(date:snapshot.date,reset:reset,used:week.usedPercent)
+        let cutoff = snapshot.date.addingTimeInterval(-8*86400)
+        readings = readings.compactMapValues { rows in
+            let recent = rows.filter { $0.date >= cutoff }
+            return recent.isEmpty ? nil : recent
+        }
+        var rows = readings[account] ?? []
+        if let last = rows.last, point.date.timeIntervalSince(last.date) < 60,
+           point.used == last.used, abs(point.reset-last.reset) <= 60 { return }
+        rows.append(point)
+        readings[account] = rows
+        if let data = try? JSONEncoder().encode(readings) {
+            defaults.set(data,forKey:Self.readingKey)
+        }
+        needsScan = true
+    }
     var monthlyFees = [String:Double]() { didSet { needsScan = true } }
     func selectAccount(_ value:String) {
         scope = value
@@ -451,6 +481,9 @@ final class Meter {
         for log in logs.values {
             for (turn,snapshot) in log.quotas {
                 let key = archive.records[log.session]?.owners?[turn] ?? log.account
+                if let plan = log.turnPlans[turn], let expected = s.plans[key], plan != expected,
+                   monthlyFees[Subscription.key(key,expected)] != nil,
+                   monthlyFees[Subscription.key(key,plan)] == nil { continue }
                 if key != Account.unknown && snapshot.date > (s.quotas[key]?.date ?? .distantPast) {
                     s.quotas[key] = snapshot
                 }
@@ -476,7 +509,8 @@ final class Meter {
             for (key,time) in log.completed { done.append((Turn(session:log.session,id:key),time)) }
         }
         s.monthlyFees = monthlyFees
-        let calibration = WeeklyCalibration(records:archive.records,monthlyFees:monthlyFees)
+        let calibration = WeeklyCalibration(records:archive.records,monthlyFees:monthlyFees,readings:readings,
+                                            reliableLogs:errors == 0 && archiveErrors == 0)
         s.analysis = calibration.reports[owner] ?? QuotaAnalysis()
         for log in visible {
             let id = log.session

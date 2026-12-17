@@ -51,27 +51,32 @@ struct WeeklyCalibration {
     private(set) var reports = [String:QuotaAnalysis]()
     private var coverage = [String:[Key:Coverage]]()
 
-    init(records:[String:UsageSnapshot],now:Date = Date(),monthlyFees:[String:Double] = [:]) {
+    init(records:[String:UsageSnapshot],now:Date = Date(),monthlyFees:[String:Double] = [:],
+         readings:[String:[WeekReading]] = [:], reliableLogs:Bool = true) {
         let cutoff = now.addingTimeInterval(-28*86400)
         var accounts = [String:[Point]]()
+        var ambiguous = [QuotaObservation]()
         for log in records.values {
             let owners = records[log.session]?.owners
             for sample in log.observations ?? [] where sample.date >= cutoff && sample.date <= now {
                 let account = owners?[sample.key.turn] ?? log.account
-                guard account != Account.unknown else { continue }
+                if account == Account.unknown { ambiguous.append(sample); continue }
+                if !sample.plan.isEmpty && monthlyFees[Subscription.key(account,sample.plan)] == nil &&
+                    monthlyFees.keys.contains(where:{ $0.hasPrefix(account+"/") }) {
+                    ambiguous.append(sample)
+                }
                 let group = Group(account:account,plan:sample.plan,model:sample.key.model)
                 accounts[account,default:[]].append(Point(id:log.id,group:group,sample:sample))
             }
         }
-        for (account,points) in accounts {
+        for account in Set(accounts.keys).union(readings.keys) {
+            let points = accounts[account] ?? []
+            let checks = (readings[account] ?? []).filter { $0.date >= cutoff && $0.date <= now }
             let ordered = points.sorted {
                 if $0.sample.date == $1.sample.date { return $0.id < $1.id }
                 return $0.sample.date < $1.sample.date
             }
-            // Unpriced automated reviews are not training data. Keep them in the
-            // timeline for the account-level quota cap, never bill them separately.
-            let candidates = ordered.filter { $0.group.model != "codex-auto-review" }
-            let histories = Self.learn(candidates)
+            let histories = Self.learn(ordered)
             let rates = histories.compactMapValues { Fit.train($0) }
             let plan = ordered.last(where:{ monthlyFees[Subscription.key(account,$0.sample.plan)] != nil })?.sample.plan
                 ?? ordered.last(where:{ !$0.sample.plan.isEmpty })?.sample.plan
@@ -79,77 +84,74 @@ struct WeeklyCalibration {
                 group.plan == plan ? CalibrationResult(model:group.model,samples:history) : nil
             }
             reports[account] = QuotaAnalysis(samples:ordered.map(\.sample).filter { $0.plan == plan },results:results,now:now)
-            // A cycle can contain several models. Bound their combined estimate by the
-            // observed weekly change; never scale it up to fill usage from other clients.
+            let samples = ordered.map(\.sample)
+            let last = samples.last { $0.plan == plan && $0.used >= 0 && $0.reset > $0.date.timeIntervalSince1970 }
+            let latest = [checks.last,last.map { WeekReading(date:$0.date,reset:$0.reset,used:$0.used) }]
+                .compactMap { $0 }.max { $0.date < $1.date }
+            var split:DeviceSplit?
+            if let latest, latest.reset > now.timeIntervalSince1970 {
+                let activity = ambiguous.isEmpty ? samples : (samples + ambiguous).sorted { $0.date < $1.date }
+                let external = reliableLogs ? WeekReading.external(checks,latest:latest,activity:activity) : 0
+                split = DeviceSplit(latest:latest,external:external)
+            }
             var cycle = [Point]()
-            for p in ordered where p.sample.used >= 0 && p.sample.reset > 0 {
-                if let first = cycle.first, abs(first.sample.reset - p.sample.reset) > 60 ||
-                    first.group.plan != p.group.plan {
-                    apply(cycle,rates:rates,fees:monthlyFees)
+            for p in ordered where p.sample.used >= 0 && p.sample.reset > p.sample.date.timeIntervalSince1970 {
+                if let first = cycle.first, abs(first.sample.reset - p.sample.reset) > 60 {
+                    apply(cycle,rates:rates,fees:monthlyFees,split:&split)
                     cycle.removeAll(keepingCapacity:true)
                 }
                 cycle.append(p)
             }
-            apply(cycle,rates:rates,fees:monthlyFees)
+            apply(cycle,rates:rates,fees:monthlyFees,split:&split)
+            reports[account]?.devices = split
         }
     }
 
-    private mutating func apply(_ cycle:[Point],rates:[Group:Fit],fees:[String:Double]) {
+    private mutating func apply(_ cycle:[Point],rates:[Group:Fit],fees:[String:Double],split:inout DeviceSplit?) {
         guard let first = cycle.first else { return }
-        let fee = fees[Subscription.key(first.group.account,first.group.plan)]
-        let monthly = fee.flatMap { Subscription.valid($0) ? $0 : nil }
+        let current = split.map { abs($0.latest.reset-first.sample.reset) <= 60 } ?? false
+        // No fallback based on the account delta. Only local token events with a fit
+        // earn a share. Bounds can reduce a prediction but never increase it.
         let delta = (cycle.map { $0.sample.used }.max() ?? first.sample.used) - first.sample.used
-        let weights = cycle.reduce(0.0) { $0 + $1.sample.weight }
-        guard weights > 0 else { return }
-        // A model without enough intervals can share an observed cycle by tariff
-        // weight. Keep this allocation out of the training set and backtests.
-        let pooled = monthly != nil && delta >= 2 && cycle.count >= 5 ? delta / weights : 0
-        let raw = cycle.map { p -> Double in
-            guard p.sample.weight > 0 else { return 0 }
-            return rates[p.group]?.predict(p.sample) ?? pooled*p.sample.weight
-        }
-        guard raw.contains(where:{ $0 > 0 }) else { return }
-        let ceiling = delta >= 2 ? delta : min(100,delta+1)
-        var adjusted = raw
-        // A long day with heavy cache traffic can have much lower consumption
-        // than its token count suggests. Limit each day's attribution separately.
+        var adjusted = cycle.map { rates[$0.group]?.predict($0.sample) ?? 0 }
         var start = 0
         var peak = first.sample.used
         while start < cycle.count {
             let day = cycle[start].sample.key.day
             let baseline = max(peak,cycle[start].sample.used)
             var end = start
-            var tokens = 0, covered = 0
-            var stable = true
             while end < cycle.count && cycle[end].sample.key.day == day {
-                let sample = cycle[end].sample
-                if sample.used < peak - 1 || (end > start && sample.used > peak + 2) { stable = false }
-                peak = max(peak,sample.used)
-                tokens += sample.tokens
-                if raw[end] > 0 { covered += sample.tokens }
+                peak = max(peak,cycle[end].sample.used)
                 end += 1
             }
-            let predicted = raw[start..<end].reduce(0,+)
+            let predicted = adjusted[start..<end].reduce(0,+)
             let observed = peak - baseline
-            // A well-observed day anchors total cost. Keep raw predictions for validation.
-            let dense = monthly != nil && stable && end-start >= 50 && tokens > 0 &&
-                Double(covered)/Double(tokens) >= 0.95 && cycle[end-1].sample.date.timeIntervalSince(cycle[start].sample.date) >= 3600
-            if predicted > 0 && observed >= 2 {
-                let dayScale = dense ? observed/predicted : min(1,observed/predicted)
-                for i in start..<end { adjusted[i] *= dayScale }
+            let limit = observed >= 2 ? observed : observed+1
+            if predicted > limit {
+                for i in start..<end { adjusted[i] *= limit/predicted }
             }
             start = end
         }
-        let scale = min(1,ceiling/adjusted.reduce(0,+))
+        let total = adjusted.reduce(0,+)
+        guard total > 0 else { return }
+        var ceiling = delta >= 2 ? delta : min(100,delta+1)
+        if current, let split {
+            ceiling = min(ceiling,max(0,split.latest.used - split.external - split.local))
+        }
+        guard ceiling > 0 else { return }
+        let scale = min(1,ceiling/total)
         for i in cycle.indices where adjusted[i] > 0 {
             let p = cycle[i]
             let percent = adjusted[i] * scale
             var part = coverage[p.id]?[p.sample.key] ?? Coverage()
             part.percent += percent
             part.tokens += p.sample.tokens
-            if let monthly {
-                part.dollars += percent/100 * monthly*12/52
+            if current { split?.local += percent }
+            if let monthly = fees[Subscription.key(p.group.account,p.group.plan)], Subscription.valid(monthly) {
+                let cost = percent/100 * monthly*12/52
+                part.dollars += cost
                 part.priced += p.sample.tokens
+                if current { split?.cost += cost }
             }
             coverage[p.id,default:[:]][p.sample.key] = part
         }
@@ -169,8 +171,8 @@ struct WeeklyCalibration {
             guard let last = previous, last.group == point.group,
                   last.sample.weight > 0, q.weight > 0,
                   abs(last.sample.reset - q.reset) <= 60,
-                  q.date.timeIntervalSince(last.sample.date) <= 1800,
-                  q.used >= peak - 1, q.used <= peak + 2 else {
+                  q.date.timeIntervalSince(last.sample.date) <= 600,
+                  q.used >= peak - 1, q.used <= peak + 1 else {
                 anchor = nil
                 peak = q.used
                 interval = Interval()
@@ -237,7 +239,7 @@ private struct Fit {
         guard recent.count >= 3 else { return nil }
         let ratios = recent.map { $0.weight/$0.delta }.sorted()
         let median = ratios[ratios.count/2]
-        let clean = recent.filter { (median/5...median*5).contains($0.weight/$0.delta) }
+        let clean = recent.filter { (median/2...median*5).contains($0.weight/$0.delta) }
         guard clean.count >= 3 else { return nil }
         let base = clean.reduce(0) { $0+$1.delta } / clean.reduce(0) { $0+$1.weight }
         var rates = Array(repeating:base,count:4)
@@ -299,7 +301,49 @@ struct CalibrationResult {
     }
 }
 
+struct DeviceSplit {
+    let latest:WeekReading
+    let external:Double
+    var local = 0.0
+    var cost = 0.0
+    var unresolved:Double { max(0,latest.used-local-external) }
+}
+
+struct WeekReading:Codable {
+    let date:Date
+    let reset:Double
+    let used:Double
+
+    static func external(_ readings:[Self],latest:Self,activity:[QuotaObservation]) -> Double {
+        let checks = readings.filter { abs($0.reset-latest.reset) <= 60 && $0.date <= latest.date }
+        guard checks.count >= 3 else { return 0 }
+        var result = 0.0
+        var peak = checks[0].used
+        var cursor = 0
+        for i in 1..<(checks.count-1) {
+            let before = checks[i-1], after = checks[i]
+            defer { peak = max(peak,after.used) }
+            guard after.used > peak, before.used == peak,
+                  after.date.timeIntervalSince(before.date) <= 1500 else { continue }
+            // Do not infer external activity from the first request after a break.
+            // Require independent samples on both sides and confirmation after ten minutes.
+            let start = before.date.addingTimeInterval(-600)
+            let end = after.date.addingTimeInterval(600)
+            while cursor < activity.count && activity[cursor].date < start { cursor += 1 }
+            if cursor < activity.count && activity[cursor].date <= end { continue }
+            var confirmed = false
+            for check in checks[(i+1)...] {
+                if check.used < after.used || check.date.timeIntervalSince(after.date) > 1500 { break }
+                if check.date >= end { confirmed = true; break }
+            }
+            if confirmed { result += after.used-peak }
+        }
+        return min(latest.used,result)
+    }
+}
+
 struct QuotaAnalysis {
+    var devices:DeviceSplit?
     struct Day {
         let date:Date
         let used:Double?

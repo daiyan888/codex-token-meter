@@ -258,6 +258,7 @@ final class QuotaMonitor: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var timestamp: Date?
     @Published private(set) var message = ""
+    var onCheck:((String,QuotaSnapshot) -> Void)?
     private var account = Account.unknown
     private var attempted = Date.distantPast
     private var generation = 0
@@ -300,7 +301,7 @@ final class QuotaMonitor: ObservableObject {
         refresh()
     }
 
-    func refresh(interval:TimeInterval = 0) {
+    func refresh(interval:TimeInterval = 0,localOnly:Bool = false) {
         guard account != Account.unknown, account != Account.all, !busy else { return }
         let now = Date()
         if message.isEmpty && windows.contains(where:{ ($0.reset ?? .distantFuture) <= now }) {
@@ -312,7 +313,7 @@ final class QuotaMonitor: ObservableObject {
         attempted = now
         busy = true
         DispatchQueue.global(qos:.utility).async { [weak self] in
-            let result = Result { try QuotaReader.read(account:key) }
+            let result = Result { try QuotaReader.read(account:key,localOnly:localOnly) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, request == self.generation else { return }
                 self.busy = false
@@ -322,7 +323,9 @@ final class QuotaMonitor: ObservableObject {
                         self.message = "等待额度重置"
                         return
                     }
-                    self.record([key:QuotaSnapshot(windows:rows,date:Date())])
+                    let snapshot = QuotaSnapshot(windows:rows,date:Date())
+                    self.record([key:snapshot])
+                    self.onCheck?(key,snapshot)
                     self.message = ""
                 case .failure(let error):
                     if case QuotaError.loginRequired = error {
@@ -411,7 +414,11 @@ private struct AnalysisPanel: View {
             if selected {
                 VStack(alignment:.leading,spacing:14) {
                     TimelineView(.periodic(from:.now,by:60)) { context in
-                        prediction(now:context.date)
+                        VStack(alignment:.leading,spacing:14) {
+                            devices(now:context.date)
+                            Divider()
+                            prediction(now:context.date)
+                        }
                     }
                     Divider()
                     trend
@@ -422,6 +429,46 @@ private struct AnalysisPanel: View {
                 Text("请选择一个账号查看额度分析").foregroundStyle(MeterStyle.muted).padding(.top,58)
             }
         }.frame(maxWidth:.infinity,minHeight:168,idealHeight:230,maxHeight:.infinity).meterCard()
+    }
+
+    @ViewBuilder private func devices(now:Date) -> some View {
+        if let d = report.devices, d.latest.reset > now.timeIntervalSince1970 {
+            VStack(alignment:.leading,spacing:9) {
+                HStack {
+                    Text("本周消耗归属").fontWeight(.semibold)
+                    Spacer()
+                    Text(d.latest.date.formatted(.dateTime.month().day().hour().minute())+" 记录")
+                        .foregroundStyle(MeterStyle.muted).font(.caption)
+                }
+                HStack(spacing:0) {
+                    stat("账号已用",percent(d.latest.used),MeterStyle.ink)
+                    stat("本机估算",d.local > 0 ? percent(d.local) : "—",MeterStyle.action)
+                    stat("疑似外部",d.external > 0 ? percent(d.external) : "未检出",.orange)
+                    stat("未归属",percent(d.unresolved),MeterStyle.muted)
+                }
+                GeometryReader { proxy in
+                    HStack(spacing:0) {
+                        MeterStyle.action.frame(width:proxy.size.width*d.local/100)
+                        Color.orange.frame(width:proxy.size.width*d.external/100)
+                        MeterStyle.muted.opacity(0.55).frame(width:proxy.size.width*d.unresolved/100)
+                        Spacer(minLength:0)
+                    }
+                }.frame(height:6).background(MeterStyle.muted.opacity(0.12)).clipShape(Capsule())
+                Text(d.cost > 0 ? String(format:"本机已估算成本 $%.3f",d.cost) : "本机成本暂缺，等待可用样本")
+                    .monospacedDigit().fontWeight(.medium)
+                Text("仅将本机空闲且延迟复核后仍存在的增量列为疑似外部。并发、记录缺失和无法判断的差额留在未归属，不计入本机成本。")
+                    .font(.caption).foregroundStyle(MeterStyle.muted).fixedSize(horizontal:false,vertical:true)
+            }
+        } else {
+            Text("等待本周官方额度记录").foregroundStyle(MeterStyle.muted)
+        }
+    }
+
+    private func stat(_ label:String,_ value:String,_ tint:Color) -> some View {
+        VStack(spacing:4) {
+            Text(label).font(.caption).foregroundStyle(MeterStyle.muted)
+            Text(value).font(.system(size:16,weight:.semibold)).foregroundStyle(tint).monospacedDigit()
+        }.lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth:.infinity)
     }
 
     private func prediction(now:Date) -> some View {

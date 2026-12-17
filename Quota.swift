@@ -95,12 +95,13 @@ enum QuotaReader {
     }
 
     // Isolate the external account from the running desktop and its managed auth file.
-    static func read(account:String) throws -> [QuotaWindow] {
+    static func read(account:String,localOnly:Bool = false) throws -> [QuotaWindow] {
         let fm = FileManager.default
         guard account != Account.unknown && account != Account.all else { throw QuotaError.loginRequired }
         let home = fm.homeDirectoryForCurrentUser
         let active = Account.profile(home:home.appendingPathComponent(".codex")).key
         let external = account != active
+        if localOnly && external { throw QuotaError.mismatch }
         let login = external ? try externalLogin(account,home:home) : nil
         let paths = ["/Applications/ChatGPT.app","/Applications/Codex.app",
                      fm.homeDirectoryForCurrentUser.path+"/Applications/ChatGPT.app",

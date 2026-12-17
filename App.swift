@@ -426,6 +426,12 @@ final class App: NSObject, NSApplicationDelegate {
         let meter = Meter(home:home,prices:prices,tierCache:directory.appendingPathComponent("turn-speeds.json"),
                           archiveDirectory:directory.appendingPathComponent("usage-v1"))
         meter.monthlyFees = Subscription.load()
+        if !smoke {
+            meter.restoreReadings()
+            store.quota.onCheck = { [weak self] account,snapshot in
+                self?.queue.async { meter.recordCheck(account:account,snapshot:snapshot) }
+            }
+        }
         store.onFees = { [weak self] fees in
             self?.queue.async { meter.monthlyFees = fees }
         }
@@ -469,6 +475,8 @@ final class App: NSObject, NSApplicationDelegate {
             s.signedIn = Account.key("demo")
             s.accounts = [s.signedIn,Account.key("second")]
             s.plans[s.signedIn] = "Pro"
+            s.analysis.devices = DeviceSplit(latest:WeekReading(date:Date(),reset:Date().timeIntervalSince1970+3600,used:20),
+                                             external:5,local:8,cost:3.69)
             s.turns[t] = Usage(input:32000,cached:25000,output:2000,usd:0.146)
             s.sessions[t.session] = s.turns[t]
             s.titles[t.session] = "Codex 用量 · 显示测试"
@@ -641,7 +649,12 @@ final class App: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self,selector:#selector(didRestoreDashboard),
             name:NSWindow.didDeminiaturizeNotification,object:dashboard)
         quotaTimer = Timer.scheduledTimer(withTimeInterval:15,repeats:true) { [weak self] _ in
-            self?.refreshQuota(interval:300)
+            guard let self, self.store.ready else { return }
+            if self.dashboard.isVisible && !self.dashboard.isMiniaturized {
+                self.refreshQuota(interval:300)
+            } else if self.store.data.quotaKey == self.store.data.signedIn {
+                self.store.quota.refresh(interval:600,localOnly:true)
+            }
         }
         timer.resume()
         monitor.start()
